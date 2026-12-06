@@ -87,6 +87,7 @@ pub struct App {
     /// An imported EQ to start from: (file name, parsed contents).
     start_eq: Option<(String, Imported)>,
     use_start_eq: bool,
+    lock_start_eq: bool,
     status: String,
     clip_warning: f64,
 }
@@ -122,6 +123,7 @@ impl App {
             length: Length::Short,
             start_eq: None,
             use_start_eq: false,
+            lock_start_eq: false,
             status: String::new(),
             clip_warning: 0.0,
         }
@@ -664,7 +666,7 @@ impl App {
                     (Some((_, imp)), true) => imp.filters.clone(),
                     _ => vec![],
                 };
-                self.start_session(Session::with_start(config, None, &start));
+                self.start_session(Session::with_start(config, None, &start, self.lock_start_eq));
             }
             let saved = session_path().filter(|p| p.exists());
             if let Some(path) = saved {
@@ -687,7 +689,8 @@ impl App {
             RichText::new(
                 "Start from no EQ, or import one you already like (your own, or an AutoEQ \
                  profile). Imported filters are kept as-is at first while broad balance is tuned \
-                 on top, then their gains, and finally their frequencies and widths, are refined too.",
+                 on top, then their gains, and finally their frequencies and widths, are refined too, \
+                 unless you lock them. Either way, new filters are added around them.",
             )
             .weak(),
         );
@@ -714,6 +717,10 @@ impl App {
                 }
             }
         });
+        if self.start_eq.is_some() && self.use_start_eq {
+            ui.checkbox(&mut self.lock_start_eq, "Keep imported filters exactly as they are")
+                .on_hover_text("The search only adds filters around them (e.g. if you trust them from sine sweeps).");
+        }
         if let (Some((name, imp)), true) = (&self.start_eq, self.use_start_eq) {
             if !imp.warnings.is_empty() {
                 egui::CollapsingHeader::new(format!("{} import note(s)", imp.warnings.len()))

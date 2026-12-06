@@ -215,7 +215,7 @@ fn starting_from_a_hand_made_eq_beats_starting_flat() {
             listener.jnd = 0.2;
             listener.noise = 0.12;
             listener.indifference = 0.06;
-            let mut s = Session::with_start(Config::default(), Some(seed), &start);
+            let mut s = Session::with_start(Config::default(), Some(seed), &start, false);
             let flat = -listener.utility(&response_curve(&[]));
             if !start.is_empty() {
                 seed_start.push(-listener.utility(&response_curve(&start)) / flat);
@@ -225,8 +225,22 @@ fn starting_from_a_hand_made_eq_beats_starting_flat() {
             if start.is_empty() { from_flat.push(r) } else { from_seed.push(r) }
         }
     }
+    let mut from_locked = vec![];
+    for seed in 0..10u64 {
+        let mut listener = FakeListener::new(&[&ideal_with_narrow_dip()], seed);
+        (listener.jnd, listener.noise, listener.indifference) = (0.2, 0.12, 0.06);
+        let mut s = Session::with_start(Config::default(), Some(seed), &hand_made_eq(), true);
+        let flat = -listener.utility(&response_curve(&[]));
+        run(&mut s, &mut listener, Length::Short.total().unwrap());
+        from_locked.push(-listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat);
+    }
+    let locked = median(from_locked);
     let (flat, seeded, start) = (median(from_flat), median(from_seed), median(seed_start));
-    println!("Short session: from flat {flat:.2}, hand-made EQ alone {start:.2}, refined from it {seeded:.2}");
+    println!(
+        "Short session: from flat {flat:.2}, hand-made EQ alone {start:.2}, refined from it {seeded:.2}, \
+         built around it (locked) {locked:.2}"
+    );
+    assert!(locked < start, "building around the locked EQ didn't improve on it");
     assert!(seeded < start, "refining didn't improve on the hand-made EQ");
     assert!(seeded < flat, "starting from the hand-made EQ didn't beat starting flat");
 }
@@ -242,7 +256,7 @@ fn a_wrong_imported_filter_gets_corrected() {
         let flat = -listener.utility(&response_curve(&[]));
         before.push(-listener.utility(&response_curve(&start)) / flat);
         let config = Config { length: Length::Medium, ..Config::default() };
-        let mut s = Session::with_start(config, Some(seed), &start);
+        let mut s = Session::with_start(config, Some(seed), &start, false);
         run(&mut s, &mut listener, Length::Medium.total().unwrap());
         let best = s.candidate(s.leaders()[0].id);
         after.push(-listener.utility(&best.curve) / flat);
