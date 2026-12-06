@@ -9,6 +9,7 @@ use geq_core::curve::{grid, response_curve, Spectrum};
 use geq_core::dsp::{Chain, Filter};
 use geq_core::evolution::{Answer, Config, Length, Session, Trial};
 use geq_core::export::{Format, Profile};
+use geq_core::import::{self, Imported};
 use rand::RngExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -83,6 +84,9 @@ pub struct App {
     audition_eq: bool,
 
     length: Length,
+    /// An imported EQ to start from: (file name, parsed contents).
+    start_eq: Option<(String, Imported)>,
+    use_start_eq: bool,
     status: String,
     clip_warning: f64,
 }
@@ -116,6 +120,8 @@ impl App {
             export_format: Format::ApoParametric,
             audition_eq: true,
             length: Length::Short,
+            start_eq: None,
+            use_start_eq: false,
             status: String::new(),
             clip_warning: 0.0,
         }
@@ -649,10 +655,16 @@ impl App {
             ui.radio_value(&mut self.length, l, l.label());
         }
         ui.add_space(8.0);
+        self.start_eq_ui(ui);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(has_track, egui::Button::new("Start a new session")).clicked() {
                 let config = Config { length: self.length, ..Config::default() };
-                self.start_session(Session::new(config, None));
+                let start = match (&self.start_eq, self.use_start_eq) {
+                    (Some((_, imp)), true) => imp.filters.clone(),
+                    _ => vec![],
+                };
+                self.start_session(Session::with_start(config, None, &start));
             }
             let saved = session_path().filter(|p| p.exists());
             if let Some(path) = saved {
@@ -667,6 +679,53 @@ impl App {
                 }
             }
         });
+    }
+
+    fn start_eq_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Starting point").strong());
+        ui.label(
+            RichText::new(
+                "Start from no EQ, or import one you already like (your own, or an AutoEQ \
+                 profile). Imported filters are kept as-is at first while broad balance is tuned \
+                 on top, then their gains, and finally their frequencies and widths, are refined too.",
+            )
+            .weak(),
+        );
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.use_start_eq, false, "No EQ (flat)");
+            let label = match &self.start_eq {
+                Some((name, imp)) => format!("{name} ({} filters)", imp.filters.len()),
+                None => "Imported EQ".into(),
+            };
+            ui.add_enabled_ui(self.start_eq.is_some(), |ui| {
+                ui.radio_value(&mut self.use_start_eq, true, label);
+            });
+            if ui.button("Import EQ file…").on_hover_text("Equalizer APO / AutoEQ / Peace parametric .txt, or a Genetic EQ .json").clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("EQ", &["txt", "json"]).pick_file() {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| import::parse(&t)) {
+                        Ok(imp) => {
+                            self.status = format!("Imported {} filters from {name}", imp.filters.len());
+                            self.start_eq = Some((name, imp));
+                            self.use_start_eq = true;
+                        }
+                        Err(e) => self.status = format!("Couldn't import {name}: {e}"),
+                    }
+                }
+            }
+        });
+        if let (Some((name, imp)), true) = (&self.start_eq, self.use_start_eq) {
+            if !imp.warnings.is_empty() {
+                egui::CollapsingHeader::new(format!("{} import note(s)", imp.warnings.len()))
+                    .id_salt("import-warnings")
+                    .show(ui, |ui| {
+                        for w in &imp.warnings {
+                            ui.label(RichText::new(w).weak());
+                        }
+                    });
+            }
+            response_plot(ui, "start-eq", &[(name.clone(), imp.filters.clone())], None);
+        }
     }
 
     fn ab_buttons(&mut self, ui: &mut egui::Ui, x: Option<bool>) {
