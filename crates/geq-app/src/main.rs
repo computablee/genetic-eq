@@ -1,5 +1,8 @@
 //! Genetic EQ: find a headphone EQ by blind A/B preference, evolved genetically.
 
+// No console window behind the app on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod decode;
 mod engine;
