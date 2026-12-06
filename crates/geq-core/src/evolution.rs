@@ -10,7 +10,11 @@
 //!   every species whose rating is not clearly worse than the overall best survives,
 //!   so equally-liked but different-sounding EQs evolve side by side instead of being
 //!   averaged together.
-//! * Mutation size adapts (1/5th-success-rule style) and never drops below the JND.
+//! * Within a species the leader is decided "king of the hill" style: a challenger that
+//!   beat the leader head-to-head takes over, even if the leader's global rating is
+//!   higher from many wins over weak opponents.
+//! * Mutation size follows the 1/5th success rule per child (×1.5 when a child beats its
+//!   parent, ×0.9 otherwise) and never drops below the listener's JND.
 
 use crate::bt::{self, Observation, Ratings};
 use crate::curve::perceptual_distance;
@@ -198,6 +202,10 @@ impl Session {
 
     pub fn candidate(&self, id: CandidateId) -> &Candidate {
         &self.candidates[id]
+    }
+
+    pub fn candidate_count(&self) -> usize {
+        self.candidates.len()
     }
 
     pub fn filters(&self, id: CandidateId) -> Vec<Filter> {
@@ -466,7 +474,44 @@ impl Session {
                 None => species.push(vec![id]),
             }
         }
+        // King of the hill: a member that beat the leader head-to-head takes over, even
+        // if the leader's global rating is higher from beating many weak opponents.
+        {
+            for s in &mut species {
+                for _ in 0..s.len() {
+                    let lead = s[0];
+                    match (1..s.len()).find(|&i| self.head_to_head(s[i], lead) > 0.0) {
+                        Some(i) => s.swap(0, i),
+                        None => break,
+                    }
+                }
+            }
+            species.sort_by(|x, y| self.rating(y[0]).total_cmp(&self.rating(x[0])));
+        }
         species
+    }
+
+    /// Net direct result of `a` against `b`: + if `a` won more of their meetings.
+    fn head_to_head(&self, a: CandidateId, b: CandidateId) -> f64 {
+        let (a, b) = (self.resolve(a), self.resolve(b));
+        self.records
+            .iter()
+            .map(|r| {
+                let (x, y) = (self.resolve(r.trial.a), self.resolve(r.trial.b));
+                let score_x = match r.answer {
+                    Answer::PreferA => 1.0,
+                    Answer::PreferB => -1.0,
+                    _ => 0.0,
+                };
+                if (x, y) == (a, b) {
+                    score_x
+                } else if (x, y) == (b, a) {
+                    -score_x
+                } else {
+                    0.0
+                }
+            })
+            .sum()
     }
 
     /// Species whose leader isn't credibly worse than the overall best.
@@ -489,19 +534,14 @@ impl Session {
     fn evolve(&mut self) {
         self.refit();
 
-        if !self.new_children.is_empty() {
-            let wins = self
-                .new_children
-                .iter()
-                .filter(|&&(c, p)| self.rating(c) > self.rating(p) + 0.05)
-                .count();
-            let ratio = wins as f64 / self.new_children.len() as f64;
-            self.step_scale = if ratio > 0.25 {
-                (self.step_scale * 1.15).min(2.0)
-            } else {
-                (self.step_scale * 0.8).max(0.25)
-            };
+        // 1/5th success rule, per child: grow on success, shrink on failure. The
+        // equilibrium is ~20% of children beating their parent.
+        for &(c, p) in &self.new_children {
+            let h2h = self.head_to_head(c, p);
+            let success = h2h > 0.0 || (h2h == 0.0 && self.rating(c) > self.rating(p) + 0.05);
+            self.step_scale *= if success { 1.5 } else { 0.9 };
         }
+        self.step_scale = self.step_scale.clamp(0.15, 2.0);
 
         let survivors = self.surviving_species();
         let champ = survivors.first().map(|s| s[0]);
@@ -532,18 +572,16 @@ impl Session {
         for (members, n) in species.iter().zip(alloc) {
             for _ in 0..n {
                 let p1 = self.tournament(members);
-                let genome = if members.len() >= 2 && self.rng.random_bool(0.3) {
+                self.ensure_stage(p1);
+                let genome = if members.len() >= 2 && self.rng.random_bool(0.2) {
                     let others: Vec<_> = members.iter().copied().filter(|&m| m != p1).collect();
                     let p2 = self.tournament(&others);
-                    for p in [p1, p2] {
-                        self.ensure_stage(p);
-                    }
+                    self.ensure_stage(p2);
                     let child = self.candidates[p1]
                         .genome
                         .crossover(&self.candidates[p2].genome, &mut self.rng);
                     self.mutate_audibly(child, self.step_scale * 0.5)
                 } else {
-                    self.ensure_stage(p1);
                     self.audible_mutant(p1, self.step_scale)
                 };
                 let c = self.add_candidate(genome, Some(p1));
@@ -724,3 +762,4 @@ mod tests {
         assert!(s.progress().is_last_stage);
     }
 }
+

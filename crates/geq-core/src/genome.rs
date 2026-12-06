@@ -62,6 +62,8 @@ pub struct StageSpec {
     pub freq_sigma_oct: f64,
     pub q_sigma_log2: f64,
     pub max_structural: usize,
+    /// Genes from this index on are new in this stage and get mutated more often.
+    pub new_from: usize,
 }
 
 pub const STAGES: [StageSpec; 3] = [
@@ -72,6 +74,7 @@ pub const STAGES: [StageSpec; 3] = [
         freq_sigma_oct: 0.0,
         q_sigma_log2: 0.0,
         max_structural: 0,
+        new_from: 0,
     },
     StageSpec {
         name: "Regions",
@@ -80,6 +83,7 @@ pub const STAGES: [StageSpec; 3] = [
         freq_sigma_oct: 0.2,
         q_sigma_log2: 0.0,
         max_structural: 0,
+        new_from: 3,
     },
     StageSpec {
         name: "Refinement",
@@ -88,6 +92,7 @@ pub const STAGES: [StageSpec; 3] = [
         freq_sigma_oct: 0.15,
         q_sigma_log2: 0.3,
         max_structural: 3,
+        new_from: 7,
     },
 ];
 
@@ -164,9 +169,20 @@ impl Genome {
     pub fn mutate(&self, spec: &StageSpec, scale: f64, rng: &mut Rng) -> Genome {
         let mut out = self.clone();
         let n = out.genes.len();
-        let p = (2.0 / n as f64).max(0.4);
-        let forced = rng.random_range(0..n);
+        let new_from = if spec.new_from < n { spec.new_from } else { 0 };
+        let (p_old, p_new) = if new_from > 0 {
+            (0.2, 0.6)
+        } else {
+            let p = (2.0 / n as f64).max(0.4);
+            (p, p)
+        };
+        let forced = if new_from > 0 && rng.random_bool(0.7) {
+            rng.random_range(new_from..n)
+        } else {
+            rng.random_range(0..n)
+        };
         for (i, gene) in out.genes.iter_mut().enumerate() {
+            let p = if i >= new_from { p_new } else { p_old };
             if i != forced && !rng.random_bool(p) {
                 continue;
             }
