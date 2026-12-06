@@ -212,12 +212,13 @@ const MIN_SURVIVAL_MARGIN: f64 = 1.0;
 
 impl Session {
     pub fn new(config: Config, seed: Option<u64>) -> Self {
-        Self::with_start(config, seed, &[])
+        Self::with_start(config, seed, &[], false)
     }
 
     /// Start from an existing EQ (e.g. the user's own, or an AutoEQ profile) instead of
-    /// flat. The imported filters are refined stage by stage; see [`Genome::seeded`].
-    pub fn with_start(config: Config, seed: Option<u64>, start: &[Filter]) -> Self {
+    /// flat. The imported filters are refined stage by stage, or kept exactly as they are
+    /// if `locked`; either way the search adds filters around them. See [`Genome::seeded`].
+    pub fn with_start(config: Config, seed: Option<u64>, start: &[Filter], locked: bool) -> Self {
         let rng = seed.map(Rng::seed_from_u64).unwrap_or_else(rng::fresh);
         let mut s = Self {
             jnd_db: config.initial_jnd_db,
@@ -240,7 +241,7 @@ impl Session {
             ratings: Ratings::default(),
             rng,
         };
-        let root = if start.is_empty() { Genome::flat(0) } else { Genome::seeded(0, start) };
+        let root = if start.is_empty() { Genome::flat(0) } else { Genome::seeded(0, start, locked) };
         let flat = s.add_candidate(root, None);
         s.population.push(flat);
         while s.population.len() < s.config.population.max(2) {

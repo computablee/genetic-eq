@@ -24,6 +24,9 @@ pub struct Gene {
     /// For a filter imported from the user's starting EQ: its original settings.
     #[serde(default)]
     pub seed: Option<Filter>,
+    /// An imported filter the user asked to keep exactly as it is.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl Gene {
@@ -35,22 +38,23 @@ impl Gene {
             q_range: (q, q),
             structural: false,
             seed: None,
+            locked: false,
         }
     }
 
     /// A gene for an imported filter. Stage 1 keeps it fixed; stage 2 lets its gain move
     /// ±3 dB (down to 0, so it can be removed); stage 3 also lets frequency move a third
-    /// of an octave and Q change by up to 1.5×.
-    fn seeded(orig: Filter, stage: usize) -> Self {
+    /// of an octave and Q change by up to 1.5×. A `locked` filter never changes.
+    fn seeded(orig: Filter, stage: usize, locked: bool) -> Self {
         let g = orig.gain_db;
-        let gain_range = if stage == 0 { (g, g) } else { (g.min(0.0) - 3.0, g.max(0.0) + 3.0) };
-        let (freq_range, q_range) = if stage >= 2 {
+        let gain_range = if stage == 0 || locked { (g, g) } else { (g.min(0.0) - 3.0, g.max(0.0) + 3.0) };
+        let (freq_range, q_range) = if stage >= 2 && !locked {
             let k = 2f64.powf(1.0 / 3.0);
             ((orig.freq / k, orig.freq * k), (orig.q / 1.5, orig.q * 1.5))
         } else {
             ((orig.freq, orig.freq), (orig.q, orig.q))
         };
-        Self { filter: orig, gain_range, freq_range, q_range, structural: false, seed: Some(orig) }
+        Self { filter: orig, gain_range, freq_range, q_range, structural: false, seed: Some(orig), locked }
     }
 
     fn is_template(&self) -> bool {
@@ -164,10 +168,11 @@ impl Genome {
         Self { genes: template(stage) }
     }
 
-    /// The stage's template genes (all 0 dB) on top of an imported starting EQ.
-    pub fn seeded(stage: usize, start: &[Filter]) -> Self {
+    /// The stage's template genes (all 0 dB) on top of an imported starting EQ. With
+    /// `locked`, the imported filters never change and the search only adds around them.
+    pub fn seeded(stage: usize, start: &[Filter], locked: bool) -> Self {
         let mut genes = template(stage);
-        genes.extend(start.iter().map(|&f| Gene::seeded(f, stage)));
+        genes.extend(start.iter().map(|&f| Gene::seeded(f, stage, locked)));
         Self { genes }
     }
 
@@ -199,7 +204,7 @@ impl Genome {
             new.clamp();
         }
         for old in self.genes.iter().filter(|g| g.seed.is_some()) {
-            let mut g = Gene::seeded(old.seed.unwrap(), stage);
+            let mut g = Gene::seeded(old.seed.unwrap(), stage, old.locked);
             g.filter = old.filter;
             g.clamp();
             genes.push(g);
@@ -254,6 +259,7 @@ impl Genome {
                 q_range: (1.5, 6.0),
                 structural: true,
                 seed: None,
+                locked: false,
             };
             gene.filter.gain_db = normal(rng) * 2.5 * scale.max(0.5);
             gene.clamp();
@@ -329,7 +335,7 @@ mod tests {
             Filter::new(FilterKind::LowShelf, 90.0, 5.0, 0.7),
         ];
         let mut rng = Rng::seed_from_u64(4);
-        let base = Genome::seeded(0, &start);
+        let base = Genome::seeded(0, &start, false);
         assert!(perceptual_distance(&base.curve(), &response_curve(&start)) < 1e-9);
 
         let mut g = base.clone();
@@ -360,6 +366,26 @@ mod tests {
             let r = x.filter.freq / x.seed.unwrap().freq;
             assert!(r > 0.79 && r < 1.26, "{r}");
         }
+    }
+
+    #[test]
+    fn locked_imported_filters_never_change() {
+        let start = [Filter::new(FilterKind::Peak, 6500.0, -4.0, 4.0), Filter::new(FilterKind::Peak, 9000.0, -3.0, 5.0)];
+        let mut rng = Rng::seed_from_u64(8);
+        let mut g = Genome::seeded(0, &start, true);
+        for stage in 0..3 {
+            g = g.extend_to_stage(stage);
+            for _ in 0..200 {
+                g = g.mutate(&STAGES[stage], 2.0, &mut rng);
+                let mut other = g.mutate(&STAGES[stage], 2.0, &mut rng);
+                other = other.crossover(&g, &mut rng);
+                for x in [&g, &other] {
+                    let seeds: Vec<Filter> = x.genes.iter().filter(|x| x.seed.is_some()).map(|x| x.filter).collect();
+                    assert_eq!(seeds, start, "stage {stage}");
+                }
+            }
+        }
+        assert!(g.genes.iter().any(|x| x.seed.is_none() && x.filter.gain_db != 0.0), "nothing was added around them");
     }
 
     #[test]
