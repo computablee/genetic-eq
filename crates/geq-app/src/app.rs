@@ -90,7 +90,17 @@ pub struct App {
     lock_start_eq: bool,
     status: String,
     clip_warning: f64,
+    /// Tuning answers given since the current track was loaded.
+    answers_on_track: usize,
 }
+
+/// After this many answers on one track, suggest switching to another.
+const SWITCH_TRACK_HINT_AFTER: usize = 30;
+
+/// The question every preference comparison asks. Phrased for long-term listening on
+/// purpose: in quick A/B switches, brighter and leaner usually sounds "clearer" and wins,
+/// even when it becomes fatiguing over an evening.
+const QUESTION: &str = "Which would you rather keep listening to for an hour?";
 
 fn session_path() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("genetic-eq").join("session.json"))
@@ -126,6 +136,7 @@ impl App {
             lock_start_eq: false,
             status: String::new(),
             clip_warning: 0.0,
+            answers_on_track: 0,
         }
     }
 
@@ -223,6 +234,7 @@ impl App {
                 self.loop_on = false;
                 self.loop_region = (0.0, secs.min(30.0));
                 self.status = format!("Playing {name}");
+                self.answers_on_track = 0;
                 self.refresh_slots();
             }
             Err(e) => self.status = format!("Couldn't load {name}: {e}"),
@@ -267,6 +279,7 @@ impl App {
         if let Some(s) = &mut self.session {
             s.answer(a);
         }
+        self.answers_on_track += 1;
         self.save_session();
         self.next_trial();
     }
@@ -635,7 +648,7 @@ impl App {
         ui.label("Then verify the result blind against no EQ, and export it.");
         ui.add_space(8.0);
         ui.label(RichText::new("Answers").strong());
-        ui.label("• Prefer A / Prefer B.");
+        ui.label("• Prefer A / Prefer B: the one you'd rather keep listening to for an hour.");
         ui.label("• No preference: you can hear a difference but like both equally.");
         ui.label("• Can't hear a difference: they sound the same to you.");
         ui.add_space(8.0);
@@ -643,6 +656,10 @@ impl App {
         ui.label("Pick music you know well, set your volume once and leave it, loop a short passage, \
                   and switch between A and B as often as you like (A / B / Space keys). \
                   Take breaks: the session saves after every answer.");
+        ui.label("Judge for long-term listening, not for which sounds more impressive. In quick \
+                  switching, the brighter, leaner version tends to sound \"clearer\" and win, but \
+                  can become fatiguing after an hour. Ask yourself which you'd rather keep \
+                  listening to, and use a few different tracks across the session.");
         ui.add_space(12.0);
 
         let has_track = self.engine.as_ref().ok().and_then(|e| e.track()).is_some();
@@ -812,10 +829,22 @@ impl App {
         let finished = p.finished;
         ui.add_space(12.0);
 
+        ui.label(RichText::new(QUESTION).size(18.0).strong());
+        ui.add_space(4.0);
         self.ab_buttons(ui, None);
         ui.add_space(8.0);
         if let Some(a) = self.verdict_buttons(ui) {
             self.answer(a);
+        }
+        if self.answers_on_track >= SWITCH_TRACK_HINT_AFTER {
+            ui.label(
+                RichText::new(format!(
+                    "{} answers on this track: consider switching to a different song, so the EQ \
+                     suits your music rather than one recording.",
+                    self.answers_on_track
+                ))
+                .weak(),
+            );
         }
         if is_check {
             ui.label(RichText::new("(This one repeats an earlier comparison to check consistency.)").weak());
@@ -922,7 +951,7 @@ impl App {
                 });
             }
             VerifyPhase::Preference { n, .. } => {
-                ui.label(format!("Preference trial {} of {PREF_TRIALS}: which do you prefer?", n + 1));
+                ui.label(format!("Preference trial {} of {PREF_TRIALS}: {}", n + 1, QUESTION.to_lowercase()));
                 ui.add_space(8.0);
                 self.ab_buttons(ui, None);
                 ui.add_space(8.0);

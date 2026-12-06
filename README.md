@@ -62,10 +62,15 @@ and windowing system.
    lock them, e.g. peak fixes you trust from sine sweeps. Either way, new filters are added
    around them. GraphicEQ files can't be imported yet.
 4. **Compare.** Switch between A and B as often as you like (`A`, `B`, `Space`), then
-   answer:
+   answer *which would you rather keep listening to for an hour?*
    - `1` prefer A, `2` prefer B
    - `3` **different, no preference**: you hear a difference but like both equally
    - `4` **can't hear a difference**
+
+   Judge for long-term listening, not for which sounds more impressive. In quick
+   switching, the brighter, leaner version tends to sound "clearer" and win, even when
+   it becomes fatiguing over an evening. Use several different tracks across a session;
+   the app suggests switching after 30 answers on one.
 5. **Verify** the winner against no EQ: 5 blind preference trials, then a 10-trial ABX
    test with the probability of having scored that well by guessing.
 6. **Export** to:
@@ -104,7 +109,11 @@ the same and keep their ratings. Within a generation:
   averaged together. (cf. Harman's finding that listeners split into groups that
   prefer quite different targets.)
 - **Mutation size** follows the 1/5th success rule per child, and genes new to a
-  stage mutate more often than already-tuned ones.
+  stage mutate more often than already-tuned ones. After stage 1, a fifth of the
+  children only re-adjust genes from earlier stages, so the bass, presence and treble
+  balance found first keeps being questioned as the rest of the EQ changes.
+- **Parameter limits reflect** rather than clamp: a mutation that would overshoot a
+  gain, frequency or Q limit bounces back inside, so values don't pile up at the edges.
 - Every tenth or so comparison repeats an earlier one with A and B swapped, to measure
   how consistent your answers are.
 
@@ -149,12 +158,14 @@ Last measured (champion's distance from the ideal relative to flat, lower is bet
 
 | Length | Typical listener | Sharp listener |
 |---|---|---|
-| Short (80) | 0.44 | 0.34 |
-| Medium (160) | 0.35 | 0.34 |
-| Long (240) | 0.36 | 0.26 |
-| Endless (400) | 0.34 | 0.21 |
+| Short (80) | 0.44 | 0.40 |
+| Medium (160) | 0.42 | 0.30 |
+| Long (240) | 0.35 | 0.27 |
+| Endless (400) | 0.35 | 0.23 |
+
+Single runs of 10 sessions each; differences of ±0.05 between runs are noise.
 
 Starting from an imported EQ (simulated sharp-ish listener whose ideal includes a narrow
-7 kHz dip that the imported EQ already fixes, Short session): from flat 0.44, the
-imported EQ alone 0.59, refined from it 0.36, locked and built around 0.33. A wrong filter in an imported EQ is only
-partly corrected: 0.45 → 0.32 over a Medium session.
+7 kHz dip that the imported EQ already fixes, Short session): from flat 0.39, the
+imported EQ alone 0.59, refined from it 0.35, locked and built around 0.31. A wrong
+filter in an imported EQ is only partly corrected: 0.45 → 0.31 over a Medium session.

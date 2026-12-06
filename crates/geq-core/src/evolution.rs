@@ -14,6 +14,8 @@
 //!   beat the leader head-to-head takes over, even if the leader's global rating is
 //!   higher from many wins over weak opponents. Upsets are confirmed with an immediate
 //!   rematch, so one lucky answer can't dethrone a leader.
+//! * From stage 2 on, a fifth of offspring only revisit earlier genes (bass, presence,
+//!   treble levels), so decisions made with less context can still be undone.
 //! * Mutation size follows the 1/5th success rule per child (×1.5 when a child beats its
 //!   parent, ×0.9 otherwise) and never drops below the listener's JND.
 
@@ -205,6 +207,9 @@ pub struct Session {
 }
 
 const PRIOR_SD: f64 = 1.5;
+/// Share of offspring (after stage 1) that only re-adjust genes from earlier stages, so
+/// early decisions such as the bass level stay open to revision.
+const P_REVISIT: f64 = 0.2;
 /// A species survives unless its leader is rated at least this much (in logits; 1.0
 /// ≈ losing 73% of the time) below the best, even once ratings are very certain.
 /// Keeps a younger, still-developing lineage from being culled too early.
@@ -693,6 +698,11 @@ impl Session {
                         .genome
                         .crossover(&self.candidates[p2].genome, &mut self.rng);
                     self.mutate_audibly(child, self.step_scale * 0.5)
+                } else if self.rng.random_bool(P_REVISIT)
+                    && let Some(g) = self.candidates[p1].genome.revisit(&STAGES[self.stage], self.step_scale, &mut self.rng)
+                    && perceptual_distance(&g.curve(), &self.candidates[p1].curve) >= self.jnd_db * 1.2
+                {
+                    g
                 } else {
                     self.audible_mutant(p1, self.step_scale)
                 };

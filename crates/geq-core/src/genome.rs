@@ -57,6 +57,18 @@ impl Gene {
         Self { filter: orig, gain_range, freq_range, q_range, structural: false, seed: Some(orig), locked }
     }
 
+    fn perturb(&mut self, spec: &StageSpec, scale: f64, rng: &mut Rng) {
+        let f = &mut self.filter;
+        f.gain_db += normal(rng) * spec.gain_sigma * scale;
+        if self.freq_range.0 < self.freq_range.1 && spec.freq_sigma_oct > 0.0 {
+            f.freq *= 2f64.powf(normal(rng) * spec.freq_sigma_oct * scale);
+        }
+        if self.q_range.0 < self.q_range.1 && spec.q_sigma_log2 > 0.0 {
+            f.q *= 2f64.powf(normal(rng) * spec.q_sigma_log2 * scale);
+        }
+        self.fold_into_ranges();
+    }
+
     fn is_template(&self) -> bool {
         !self.structural && self.seed.is_none()
     }
@@ -73,12 +85,40 @@ impl Gene {
         self
     }
 
-    fn clamp(&mut self) {
+    /// Bring parameters back inside their ranges by *reflecting* off the limits
+    /// (frequency and Q in log space). Clamping would park every overshoot exactly on the
+    /// limit, where half of all later mutations push it back again, so values would pile
+    /// up at the edges of the search space.
+    fn fold_into_ranges(&mut self) {
         let f = &mut self.filter;
-        f.gain_db = f.gain_db.clamp(self.gain_range.0, self.gain_range.1);
-        f.freq = f.freq.clamp(self.freq_range.0, self.freq_range.1);
-        f.q = f.q.clamp(self.q_range.0, self.q_range.1);
+        f.gain_db = reflect(f.gain_db, self.gain_range.0, self.gain_range.1);
+        f.freq = reflect_log(f.freq, self.freq_range.0, self.freq_range.1);
+        f.q = reflect_log(f.q, self.q_range.0, self.q_range.1);
     }
+}
+
+/// [`reflect`] in log2 space, leaving in-range values bit-for-bit untouched.
+fn reflect_log(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(hi > lo) {
+        lo
+    } else if (lo..=hi).contains(&x) {
+        x
+    } else {
+        reflect(x.log2(), lo.log2(), hi.log2()).exp2().clamp(lo, hi)
+    }
+}
+
+/// Fold `x` into `[lo, hi]` by reflecting off the ends (as many times as needed).
+fn reflect(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(hi > lo) {
+        return lo;
+    }
+    if (lo..=hi).contains(&x) {
+        return x;
+    }
+    let width = hi - lo;
+    let y = (x - lo).rem_euclid(2.0 * width);
+    lo + if y > width { 2.0 * width - y } else { y }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -201,12 +241,12 @@ impl Genome {
         let old_template: Vec<&Gene> = self.genes.iter().filter(|g| g.is_template()).collect();
         for (new, old) in genes.iter_mut().zip(old_template) {
             new.filter = old.filter;
-            new.clamp();
+            new.fold_into_ranges();
         }
         for old in self.genes.iter().filter(|g| g.seed.is_some()) {
             let mut g = Gene::seeded(old.seed.unwrap(), stage, old.locked);
             g.filter = old.filter;
-            g.clamp();
+            g.fold_into_ranges();
             genes.push(g);
         }
         genes.extend(self.genes.iter().filter(|g| g.structural).cloned());
@@ -233,22 +273,12 @@ impl Genome {
         } else {
             mutable[rng.random_range(0..mutable.len())]
         };
-        for (i, gene) in out.genes.iter_mut().enumerate() {
+        for i in 0..n {
             let p = if i >= new_from { p_new } else { p_old };
-            if i != forced && !rng.random_bool(p) {
-                continue;
+            if i == forced || rng.random_bool(p) {
+                out.genes[i].perturb(spec, scale, rng);
             }
-            let f = &mut gene.filter;
-            f.gain_db += normal(rng) * spec.gain_sigma * scale;
-            if gene.freq_range.0 < gene.freq_range.1 && spec.freq_sigma_oct > 0.0 {
-                f.freq *= 2f64.powf(normal(rng) * spec.freq_sigma_oct * scale);
-            }
-            if gene.q_range.0 < gene.q_range.1 && spec.q_sigma_log2 > 0.0 {
-                f.q *= 2f64.powf(normal(rng) * spec.q_sigma_log2 * scale);
-            }
-            gene.clamp();
         }
-
         let structural = out.genes.iter().filter(|g| g.structural).count();
         if structural < spec.max_structural && rng.random_bool(0.15) {
             let freq = 80.0 * 2f64.powf(rng.random_range(0.0..(14_000f64 / 80.0).log2()));
@@ -262,7 +292,7 @@ impl Genome {
                 locked: false,
             };
             gene.filter.gain_db = normal(rng) * 2.5 * scale.max(0.5);
-            gene.clamp();
+            gene.fold_into_ranges();
             out.genes.push(gene);
         } else if structural > 0 && rng.random_bool(0.08) {
             let k = rng.random_range(0..structural);
@@ -277,6 +307,26 @@ impl Genome {
             out.genes.remove(idx);
         }
         out
+    }
+
+    /// Revisit earlier decisions: mutate only genes that existed before this stage (e.g.
+    /// the stage-1 bass, presence and treble levels), so a choice made early, with less
+    /// context, can still be undone later. `None` in stage 1, which has no earlier genes.
+    pub fn revisit(&self, spec: &StageSpec, scale: f64, rng: &mut Rng) -> Option<Genome> {
+        let old: Vec<usize> = (0..spec.new_from.min(self.genes.len()))
+            .filter(|&i| self.genes[i].is_mutable(spec))
+            .collect();
+        if old.is_empty() {
+            return None;
+        }
+        let mut out = self.clone();
+        let forced = old[rng.random_range(0..old.len())];
+        for &i in &old {
+            if i == forced || rng.random_bool(0.5) {
+                out.genes[i].perturb(spec, scale, rng);
+            }
+        }
+        Some(out)
     }
 
     /// Uniform crossover with occasional blending. Both parents must be in the same stage.
@@ -295,7 +345,7 @@ impl Genome {
             } else if rng.random_bool(0.5) {
                 *f = *b;
             }
-            out.genes[i].clamp();
+            out.genes[i].fold_into_ranges();
         }
         // Structural genes: inherit each parent's with probability 1/2.
         out.genes.retain(|g| !g.structural || rng.random_bool(0.5));
@@ -386,6 +436,35 @@ mod tests {
             }
         }
         assert!(g.genes.iter().any(|x| x.seed.is_none() && x.filter.gain_db != 0.0), "nothing was added around them");
+    }
+
+    #[test]
+    fn reflection_folds_into_range_without_piling_up_at_the_limits() {
+        assert_eq!(reflect(7.0, -6.0, 6.0), 5.0);
+        assert_eq!(reflect(-8.5, -6.0, 6.0), -3.5);
+        assert_eq!(reflect(31.0, -6.0, 6.0), 5.0);
+        assert_eq!(reflect(2.0, 3.0, 3.0), 3.0);
+        // A long random walk shouldn't spend lots of time exactly on a limit.
+        let mut rng = Rng::seed_from_u64(11);
+        let mut g = Genome::flat(0);
+        let mut at_limit = 0;
+        for _ in 0..2000 {
+            g = g.mutate(&STAGES[0], 2.0, &mut rng);
+            at_limit += g.genes.iter().filter(|x| x.filter.gain_db.abs() >= x.gain_range.1 - 1e-9).count();
+        }
+        assert!(at_limit < 60, "{at_limit} gene-steps parked on a limit");
+    }
+
+    #[test]
+    fn revisit_only_touches_earlier_genes() {
+        let mut rng = Rng::seed_from_u64(12);
+        let g = Genome::flat(1).mutate(&STAGES[1], 1.0, &mut rng);
+        assert!(g.revisit(&STAGES[0], 1.0, &mut rng).is_none());
+        for _ in 0..50 {
+            let r = g.revisit(&STAGES[1], 1.0, &mut rng).unwrap();
+            assert_ne!(r.genes[..3], g.genes[..3]);
+            assert_eq!(r.genes[3..], g.genes[3..]);
+        }
     }
 
     #[test]
