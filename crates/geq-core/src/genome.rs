@@ -1,0 +1,283 @@
+//! The EQ genome and the staged ("complexifying") search space.
+//!
+//! Stage 1 only moves three broad gains, stage 2 adds region peaks, stage 3 frees
+//! frequency and Q and lets structural mutation add narrow peaks. Each stage starts from
+//! the previous stage's winners with the new genes at 0 dB, so they sound identical
+//! and keep their ratings.
+
+use crate::curve::response_curve;
+use crate::dsp::{Filter, FilterKind};
+use crate::rng::{normal, Rng};
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gene {
+    pub filter: Filter,
+    pub gain_range: (f64, f64),
+    /// Equal bounds mean the frequency is fixed.
+    pub freq_range: (f64, f64),
+    /// Equal bounds mean Q is fixed.
+    pub q_range: (f64, f64),
+    /// Added by structural mutation (and therefore removable).
+    pub structural: bool,
+}
+
+impl Gene {
+    fn fixed(kind: FilterKind, freq: f64, q: f64, gain: (f64, f64)) -> Self {
+        Self {
+            filter: Filter::new(kind, freq, 0.0, q),
+            gain_range: gain,
+            freq_range: (freq, freq),
+            q_range: (q, q),
+            structural: false,
+        }
+    }
+
+    fn with_ranges(mut self, freq: (f64, f64), q: (f64, f64)) -> Self {
+        self.freq_range = freq;
+        self.q_range = q;
+        self
+    }
+
+    fn clamp(&mut self) {
+        let f = &mut self.filter;
+        f.gain_db = f.gain_db.clamp(self.gain_range.0, self.gain_range.1);
+        f.freq = f.freq.clamp(self.freq_range.0, self.freq_range.1);
+        f.q = f.q.clamp(self.q_range.0, self.q_range.1);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Genome {
+    pub genes: Vec<Gene>,
+}
+
+/// Mutation settings for one stage. Sigmas are in perceptual units: dB, octaves, log2(Q).
+#[derive(Clone, Debug)]
+pub struct StageSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub gain_sigma: f64,
+    pub freq_sigma_oct: f64,
+    pub q_sigma_log2: f64,
+    pub max_structural: usize,
+}
+
+pub const STAGES: [StageSpec; 3] = [
+    StageSpec {
+        name: "Tonal balance",
+        description: "Bass, presence and treble levels only.",
+        gain_sigma: 2.0,
+        freq_sigma_oct: 0.0,
+        q_sigma_log2: 0.0,
+        max_structural: 0,
+    },
+    StageSpec {
+        name: "Regions",
+        description: "Adds warmth, midrange, harshness and sibilance bands.",
+        gain_sigma: 1.6,
+        freq_sigma_oct: 0.2,
+        q_sigma_log2: 0.0,
+        max_structural: 0,
+    },
+    StageSpec {
+        name: "Refinement",
+        description: "Frees frequencies and widths, and can add narrow peaks.",
+        gain_sigma: 1.0,
+        freq_sigma_oct: 0.15,
+        q_sigma_log2: 0.3,
+        max_structural: 3,
+    },
+];
+
+/// The non-structural genes that exist at `stage` (0-based), with their ranges.
+fn template(stage: usize) -> Vec<Gene> {
+    use FilterKind::*;
+    let mut g = vec![
+        Gene::fixed(LowShelf, 105.0, 0.71, (-6.0, 6.0)),
+        Gene::fixed(Peak, 3000.0, 0.8, (-5.0, 5.0)),
+        Gene::fixed(HighShelf, 6000.0, 0.71, (-6.0, 6.0)),
+    ];
+    if stage >= 1 {
+        g.extend([
+            Gene::fixed(Peak, 250.0, 1.2, (-5.0, 5.0)).with_ranges((180.0, 350.0), (1.2, 1.2)),
+            Gene::fixed(Peak, 1000.0, 1.2, (-4.0, 4.0)).with_ranges((700.0, 1500.0), (1.2, 1.2)),
+            Gene::fixed(Peak, 4500.0, 2.0, (-6.0, 4.0)).with_ranges((3500.0, 6000.0), (2.0, 2.0)),
+            Gene::fixed(Peak, 7500.0, 2.5, (-6.0, 4.0)).with_ranges((6000.0, 10_000.0), (2.5, 2.5)),
+        ]);
+    }
+    if stage >= 2 {
+        let unlock = [
+            ((60.0, 200.0), (0.5, 1.0)),
+            ((2000.0, 4500.0), (0.5, 1.5)),
+            ((4000.0, 12_000.0), (0.5, 1.0)),
+            ((150.0, 400.0), (0.7, 3.0)),
+            ((600.0, 1800.0), (0.7, 3.0)),
+            ((3000.0, 6500.0), (0.7, 4.0)),
+            ((5500.0, 11_000.0), (0.7, 4.0)),
+        ];
+        for (gene, (fr, qr)) in g.iter_mut().zip(unlock) {
+            gene.freq_range = fr;
+            gene.q_range = qr;
+        }
+    }
+    g
+}
+
+impl Genome {
+    pub fn flat(stage: usize) -> Self {
+        Self { genes: template(stage) }
+    }
+
+    pub fn filters(&self) -> Vec<Filter> {
+        self.genes.iter().map(|g| g.filter).collect()
+    }
+
+    /// Filters that actually do something (for export).
+    pub fn active_filters(&self) -> Vec<Filter> {
+        self.genes
+            .iter()
+            .map(|g| g.filter)
+            .filter(|f| f.gain_db.abs() >= 0.05)
+            .collect()
+    }
+
+    pub fn curve(&self) -> Vec<f64> {
+        response_curve(&self.filters())
+    }
+
+    /// Re-express this genome in `stage`'s search space. Existing values are kept (and
+    /// clamped to the new ranges, which only ever widen); new genes start at 0 dB.
+    pub fn extend_to_stage(&self, stage: usize) -> Genome {
+        let mut genes = template(stage);
+        let fixed: Vec<&Gene> = self.genes.iter().filter(|g| !g.structural).collect();
+        for (new, old) in genes.iter_mut().zip(fixed) {
+            new.filter = old.filter;
+            new.clamp();
+        }
+        genes.extend(self.genes.iter().filter(|g| g.structural).cloned());
+        Genome { genes }
+    }
+
+    /// Gaussian mutation scaled by `scale`; always changes at least one gene.
+    pub fn mutate(&self, spec: &StageSpec, scale: f64, rng: &mut Rng) -> Genome {
+        let mut out = self.clone();
+        let n = out.genes.len();
+        let p = (2.0 / n as f64).max(0.4);
+        let forced = rng.random_range(0..n);
+        for (i, gene) in out.genes.iter_mut().enumerate() {
+            if i != forced && !rng.random_bool(p) {
+                continue;
+            }
+            let f = &mut gene.filter;
+            f.gain_db += normal(rng) * spec.gain_sigma * scale;
+            if gene.freq_range.0 < gene.freq_range.1 && spec.freq_sigma_oct > 0.0 {
+                f.freq *= 2f64.powf(normal(rng) * spec.freq_sigma_oct * scale);
+            }
+            if gene.q_range.0 < gene.q_range.1 && spec.q_sigma_log2 > 0.0 {
+                f.q *= 2f64.powf(normal(rng) * spec.q_sigma_log2 * scale);
+            }
+            gene.clamp();
+        }
+
+        let structural = out.genes.iter().filter(|g| g.structural).count();
+        if structural < spec.max_structural && rng.random_bool(0.15) {
+            let freq = 80.0 * 2f64.powf(rng.random_range(0.0..(14_000f64 / 80.0).log2()));
+            let mut gene = Gene {
+                filter: Filter::new(FilterKind::Peak, freq, 0.0, rng.random_range(1.5..6.0)),
+                gain_range: (-5.0, 4.0),
+                freq_range: (80.0, 14_000.0),
+                q_range: (1.5, 6.0),
+                structural: true,
+            };
+            gene.filter.gain_db = normal(rng) * 2.5 * scale.max(0.5);
+            gene.clamp();
+            out.genes.push(gene);
+        } else if structural > 0 && rng.random_bool(0.08) {
+            let k = rng.random_range(0..structural);
+            let idx = out
+                .genes
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.structural)
+                .nth(k)
+                .map(|(i, _)| i)
+                .unwrap();
+            out.genes.remove(idx);
+        }
+        out
+    }
+
+    /// Uniform crossover with occasional blending. Both parents must be in the same stage.
+    pub fn crossover(&self, other: &Genome, rng: &mut Rng) -> Genome {
+        let mut out = self.clone();
+        let fixed = |g: &Genome| g.genes.iter().filter(|x| !x.structural).count();
+        let n = fixed(self).min(fixed(other));
+        for i in 0..n {
+            let (a, b) = (&self.genes[i].filter, &other.genes[i].filter);
+            let f = &mut out.genes[i].filter;
+            if rng.random_bool(0.3) {
+                let t: f64 = rng.random();
+                f.gain_db = a.gain_db + t * (b.gain_db - a.gain_db);
+                f.freq = a.freq * (b.freq / a.freq).powf(t);
+                f.q = a.q * (b.q / a.q).powf(t);
+            } else if rng.random_bool(0.5) {
+                *f = *b;
+            }
+            out.genes[i].clamp();
+        }
+        // Structural genes: inherit each parent's with probability 1/2.
+        out.genes.retain(|g| !g.structural || rng.random_bool(0.5));
+        for g in other.genes.iter().filter(|g| g.structural) {
+            if rng.random_bool(0.5) {
+                out.genes.push(g.clone());
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::perceptual_distance;
+    use rand::SeedableRng;
+
+    #[test]
+    fn extending_preserves_sound() {
+        let mut rng = Rng::seed_from_u64(1);
+        let mut g = Genome::flat(0);
+        for _ in 0..5 {
+            g = g.mutate(&STAGES[0], 1.0, &mut rng);
+        }
+        let g1 = g.extend_to_stage(1);
+        let g2 = g1.extend_to_stage(2);
+        assert_eq!(g1.genes.len(), 7);
+        assert!(perceptual_distance(&g.curve(), &g1.curve()) < 1e-9);
+        assert!(perceptual_distance(&g.curve(), &g2.curve()) < 1e-9);
+    }
+
+    #[test]
+    fn mutation_respects_bounds_and_stage_locks() {
+        let mut rng = Rng::seed_from_u64(2);
+        let mut g = Genome::flat(0);
+        for _ in 0..200 {
+            g = g.mutate(&STAGES[0], 3.0, &mut rng);
+            for gene in &g.genes {
+                let f = gene.filter;
+                assert!(f.gain_db >= gene.gain_range.0 && f.gain_db <= gene.gain_range.1);
+                assert_eq!(f.freq, gene.freq_range.0, "stage 1 must not move frequencies");
+            }
+        }
+        let mut g = Genome::flat(2);
+        let mut saw_structural = false;
+        for _ in 0..200 {
+            g = g.mutate(&STAGES[2], 1.0, &mut rng);
+            let s = g.genes.iter().filter(|x| x.structural).count();
+            assert!(s <= STAGES[2].max_structural);
+            saw_structural |= s > 0;
+        }
+        assert!(saw_structural);
+    }
+}
