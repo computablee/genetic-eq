@@ -12,7 +12,8 @@
 //!   averaged together.
 //! * Within a species the leader is decided "king of the hill" style: a challenger that
 //!   beat the leader head-to-head takes over, even if the leader's global rating is
-//!   higher from many wins over weak opponents.
+//!   higher from many wins over weak opponents. Upsets are confirmed with an immediate
+//!   rematch, so one lucky answer can't dethrone a leader.
 //! * Mutation size follows the 1/5th success rule per child (×1.5 when a child beats its
 //!   parent, ×0.9 otherwise) and never drops below the listener's JND.
 
@@ -28,8 +29,57 @@ use std::collections::VecDeque;
 
 pub type CandidateId = usize;
 
+/// How long the user wants to tune for. Sets how many answers each stage gets before
+/// the search moves on to the next, more detailed stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Length {
+    /// ~20 minutes at ~15 s per answer.
+    #[default]
+    Short,
+    /// ~40 minutes.
+    Medium,
+    /// ~60 minutes, comfortably split over several sittings.
+    Long,
+    /// No end: keeps refining in the last stage until the user is happy.
+    Endless,
+}
+
+impl Length {
+    pub const ALL: [Length; 4] = [Length::Short, Length::Medium, Length::Long, Length::Endless];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Length::Short => "Short: about 20 minutes (80 comparisons)",
+            Length::Medium => "Medium: about 40 minutes (160 comparisons)",
+            Length::Long => "Long: about an hour (240 comparisons), over several sittings if you like",
+            Length::Endless => "Endless: keep refining until you're happy",
+        }
+    }
+
+    /// Planned number of answers, if any.
+    pub fn total(self) -> Option<usize> {
+        match self {
+            Length::Endless => None,
+            _ => Some(self.stage_budget().iter().sum()),
+        }
+    }
+
+    /// Answers per stage before automatically moving on.
+    pub fn stage_budget(self) -> [usize; 3] {
+        match self {
+            Length::Short => [25, 30, 25],
+            Length::Medium => [40, 60, 60],
+            Length::Long => [50, 90, 100],
+            Length::Endless => [50, 90, usize::MAX],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
+    /// Session length; controls when stages advance.
+    #[serde(default)]
+    pub length: Length,
     /// Candidates per generation (elites + offspring).
     pub population: usize,
     /// Maximum number of species kept alive at once.
@@ -48,6 +98,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            length: Length::Short,
             population: 6,
             max_species: 3,
             species_radius_db: 1.2,
@@ -113,6 +164,10 @@ pub struct Progress {
     /// (consistent, total) flipped repeats.
     pub consistency: (u32, u32),
     pub converged: bool,
+    /// Planned number of answers (`None` for endless).
+    pub planned: Option<usize>,
+    /// The planned number of answers has been reached (the user may keep going).
+    pub finished: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +205,10 @@ pub struct Session {
 }
 
 const PRIOR_SD: f64 = 1.5;
+/// A species survives unless its leader is rated at least this much (in logits; 1.0
+/// ≈ losing 73% of the time) below the best, even once ratings are very certain.
+/// Keeps a younger, still-developing lineage from being culled too early.
+const MIN_SURVIVAL_MARGIN: f64 = 1.0;
 
 impl Session {
     pub fn new(config: Config, seed: Option<u64>) -> Self {
@@ -204,6 +263,11 @@ impl Session {
         &self.candidates[id]
     }
 
+    /// Change the session length mid-way (e.g. switch to endless to keep going).
+    pub fn set_length(&mut self, length: Length) {
+        self.config.length = length;
+    }
+
     pub fn candidate_count(&self) -> usize {
         self.candidates.len()
     }
@@ -242,7 +306,9 @@ impl Session {
             jnd_db: self.jnd_db,
             species: self.surviving_species().len(),
             consistency: self.consistency,
-            converged: self.stall >= self.config.converge_after_stall && self.step_scale <= 0.5,
+            converged: self.converged(),
+            planned: self.config.length.total(),
+            finished: self.config.length.total().is_some_and(|t| self.records.len() >= t),
         }
     }
 
@@ -263,9 +329,17 @@ impl Session {
     // ----- the trial loop ------------------------------------------------------------
 
     /// The trial to present now. Stable until [`Session::answer`] is called.
+    ///
+    /// Moves on to the next stage automatically once this stage's share of the session
+    /// length is used up, or earlier if it has converged after at least half of it.
     pub fn current_trial(&mut self) -> Trial {
         if let Some(t) = self.pending {
             return t;
+        }
+        let budget = self.config.length.stage_budget()[self.stage];
+        let used = self.records.len() - self.stage_start_record;
+        if self.stage + 1 < STAGES.len() && (used >= budget || (self.converged() && used >= budget / 2)) {
+            self.advance_stage();
         }
         let t = self.make_trial();
         self.pending = Some(t);
@@ -302,6 +376,17 @@ impl Session {
         }
         self.jnd_db = self.jnd_db.clamp(0.15, 2.0);
 
+        // Confirm upsets: if the lower-rated candidate won their first meeting, ask for a
+        // rematch before it can dethrone anyone (one lucky answer shouldn't).
+        let winner_loser = match answer {
+            Answer::PreferA => Some((trial.a, trial.b)),
+            Answer::PreferB => Some((trial.b, trial.a)),
+            _ => None,
+        };
+        let upset = winner_loser
+            .filter(|&(w, l)| trial.check_of.is_none() && self.rating(w) < self.rating(l))
+            .filter(|&(w, l)| self.meetings(w, l) == 0);
+
         self.records.push(Record {
             trial,
             answer,
@@ -310,6 +395,20 @@ impl Session {
             generation: self.generation,
         });
         self.refit();
+        if let Some(pair) = upset {
+            self.queue.push_front(pair);
+        }
+    }
+
+    fn meetings(&self, a: CandidateId, b: CandidateId) -> usize {
+        let (a, b) = (self.resolve(a), self.resolve(b));
+        self.records
+            .iter()
+            .filter(|r| {
+                let (x, y) = (self.resolve(r.trial.a), self.resolve(r.trial.b));
+                (x, y) == (a, b) || (x, y) == (b, a)
+            })
+            .count()
     }
 
     /// Move to the next, more detailed stage. Returns false if already at the last one.
@@ -333,6 +432,10 @@ impl Session {
     }
 
     // ----- internals -----------------------------------------------------------------
+
+    fn converged(&self) -> bool {
+        self.stall >= self.config.converge_after_stall && self.step_scale <= 0.5
+    }
 
     fn add_candidate(&mut self, genome: Genome, parent: Option<CandidateId>) -> CandidateId {
         let id = self.candidates.len();
@@ -525,7 +628,8 @@ impl Session {
             .into_iter()
             .filter(|s| {
                 let l = s[0];
-                l == best || self.rating(l) >= rb - (sb * sb + self.rating_sd(l).powi(2)).sqrt()
+                let margin = (sb * sb + self.rating_sd(l).powi(2)).sqrt().max(MIN_SURVIVAL_MARGIN);
+                l == best || self.rating(l) >= rb - margin
             })
             .take(self.config.max_species)
             .collect()
@@ -749,6 +853,26 @@ mod tests {
         assert_eq!(back.current_trial(), t);
         assert_eq!(back.records().len(), 9);
         assert!((back.rating(t.a) - s.rating(t.a)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stages_advance_automatically_with_length() {
+        let mut s = Session::new(Config { length: Length::Short, ..Config::default() }, Some(9));
+        let budget = Length::Short.stage_budget();
+        for _ in 0..budget[0] + budget[1] {
+            s.current_trial();
+            s.answer(Answer::PreferA);
+        }
+        s.current_trial();
+        assert_eq!(s.progress().stage, 2);
+        assert!(!s.progress().finished);
+        for _ in 0..budget[2] {
+            s.current_trial();
+            s.answer(Answer::PreferB);
+        }
+        assert!(s.progress().finished);
+        s.set_length(Length::Endless);
+        assert!(!s.progress().finished && s.progress().planned.is_none());
     }
 
     #[test]

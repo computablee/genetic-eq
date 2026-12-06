@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, Key, RichText, Vec2};
 use egui_plot::{GridInput, GridMark, Line, Plot};
 use geq_core::curve::{grid, response_curve, Spectrum};
 use geq_core::dsp::{Chain, Filter};
-use geq_core::evolution::{Answer, Config, Session, Trial};
+use geq_core::evolution::{Answer, Config, Length, Session, Trial};
 use geq_core::export::{Format, Profile};
 use rand::RngExt;
 use std::path::{Path, PathBuf};
@@ -82,6 +82,7 @@ pub struct App {
     export_format: Format,
     audition_eq: bool,
 
+    length: Length,
     status: String,
     clip_warning: f64,
 }
@@ -114,6 +115,7 @@ impl App {
             export_name: "My headphones".into(),
             export_format: Format::ApoParametric,
             audition_eq: true,
+            length: Length::Short,
             status: String::new(),
             clip_warning: 0.0,
         }
@@ -639,9 +641,18 @@ impl App {
         if !has_track {
             ui.colored_label(Color32::YELLOW, "Load a track from the library first.");
         }
+        ui.label(RichText::new("Session length").strong());
+        ui.label(RichText::new("Assuming ~15 s per comparison. Longer sessions get closer, \
+                                especially if your answers are consistent. You can stop early or \
+                                keep going at any point.").weak());
+        for l in Length::ALL {
+            ui.radio_value(&mut self.length, l, l.label());
+        }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(has_track, egui::Button::new("Start a new session")).clicked() {
-                self.start_session(Session::new(Config::default(), None));
+                let config = Config { length: self.length, ..Config::default() };
+                self.start_session(Session::new(config, None));
             }
             let saved = session_path().filter(|p| p.exists());
             if let Some(path) = saved {
@@ -706,6 +717,12 @@ impl App {
         let p = s.progress();
         ui.heading(format!("Stage {} of 3: {}", p.stage + 1, p.stage_name));
         ui.label(p.stage_description);
+        if let Some(total) = p.planned {
+            ui.add(
+                egui::ProgressBar::new((p.comparisons as f32 / total as f32).min(1.0))
+                    .text(format!("{} / {total} comparisons", p.comparisons)),
+            );
+        }
         ui.label(
             RichText::new(format!(
                 "Comparison {} · generation {} · step size {:.2} · hearing threshold ≈ {:.2} dB · {} lineage{}{}",
@@ -726,6 +743,7 @@ impl App {
         let is_check = self.trial.is_some_and(|t| t.check_of.is_some());
         let converged = p.converged;
         let last = p.is_last_stage;
+        let finished = p.finished;
         ui.add_space(12.0);
 
         self.ab_buttons(ui, None);
@@ -738,7 +756,19 @@ impl App {
         }
 
         ui.add_space(16.0);
-        if converged {
+        if finished {
+            ui.colored_label(
+                Color32::LIGHT_GREEN,
+                "You've reached the planned number of comparisons: time to verify. \
+                 Or keep going: more answers keep refining it.",
+            );
+            if ui.button("Keep going (endless)").clicked() {
+                if let Some(s) = &mut self.session {
+                    s.set_length(Length::Endless);
+                }
+                self.save_session();
+            }
+        } else if converged {
             ui.colored_label(
                 Color32::LIGHT_GREEN,
                 if last {
