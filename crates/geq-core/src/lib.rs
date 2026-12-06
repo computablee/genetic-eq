@@ -1,14 +1,10 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Core of Genetic EQ: DSP, the staged evolutionary search driven by blind A/B
+//! preferences, and exporters for common parametric EQ formats.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod bt;
+pub mod curve;
+pub mod dsp;
+pub mod evolution;
+pub mod export;
+pub mod genome;
+pub mod rng;
