@@ -21,6 +21,9 @@ pub struct Gene {
     pub q_range: (f64, f64),
     /// Added by structural mutation (and therefore removable).
     pub structural: bool,
+    /// For a filter imported from the user's starting EQ: its original settings.
+    #[serde(default)]
+    pub seed: Option<Filter>,
 }
 
 impl Gene {
@@ -31,7 +34,33 @@ impl Gene {
             freq_range: (freq, freq),
             q_range: (q, q),
             structural: false,
+            seed: None,
         }
+    }
+
+    /// A gene for an imported filter. Stage 1 keeps it fixed; stage 2 lets its gain move
+    /// ±3 dB (down to 0, so it can be removed); stage 3 also lets frequency move a third
+    /// of an octave and Q change by up to 1.5×.
+    fn seeded(orig: Filter, stage: usize) -> Self {
+        let g = orig.gain_db;
+        let gain_range = if stage == 0 { (g, g) } else { (g.min(0.0) - 3.0, g.max(0.0) + 3.0) };
+        let (freq_range, q_range) = if stage >= 2 {
+            let k = 2f64.powf(1.0 / 3.0);
+            ((orig.freq / k, orig.freq * k), (orig.q / 1.5, orig.q * 1.5))
+        } else {
+            ((orig.freq, orig.freq), (orig.q, orig.q))
+        };
+        Self { filter: orig, gain_range, freq_range, q_range, structural: false, seed: Some(orig) }
+    }
+
+    fn is_template(&self) -> bool {
+        !self.structural && self.seed.is_none()
+    }
+
+    fn is_mutable(&self, spec: &StageSpec) -> bool {
+        self.gain_range.0 < self.gain_range.1
+            || (spec.freq_sigma_oct > 0.0 && self.freq_range.0 < self.freq_range.1)
+            || (spec.q_sigma_log2 > 0.0 && self.q_range.0 < self.q_range.1)
     }
 
     fn with_ranges(mut self, freq: (f64, f64), q: (f64, f64)) -> Self {
@@ -135,6 +164,13 @@ impl Genome {
         Self { genes: template(stage) }
     }
 
+    /// The stage's template genes (all 0 dB) on top of an imported starting EQ.
+    pub fn seeded(stage: usize, start: &[Filter]) -> Self {
+        let mut genes = template(stage);
+        genes.extend(start.iter().map(|&f| Gene::seeded(f, stage)));
+        Self { genes }
+    }
+
     pub fn filters(&self) -> Vec<Filter> {
         self.genes.iter().map(|g| g.filter).collect()
     }
@@ -154,12 +190,19 @@ impl Genome {
 
     /// Re-express this genome in `stage`'s search space. Existing values are kept (and
     /// clamped to the new ranges, which only ever widen); new genes start at 0 dB.
+    /// Gene order is always: template genes, imported (seed) genes, structural genes.
     pub fn extend_to_stage(&self, stage: usize) -> Genome {
         let mut genes = template(stage);
-        let fixed: Vec<&Gene> = self.genes.iter().filter(|g| !g.structural).collect();
-        for (new, old) in genes.iter_mut().zip(fixed) {
+        let old_template: Vec<&Gene> = self.genes.iter().filter(|g| g.is_template()).collect();
+        for (new, old) in genes.iter_mut().zip(old_template) {
             new.filter = old.filter;
             new.clamp();
+        }
+        for old in self.genes.iter().filter(|g| g.seed.is_some()) {
+            let mut g = Gene::seeded(old.seed.unwrap(), stage);
+            g.filter = old.filter;
+            g.clamp();
+            genes.push(g);
         }
         genes.extend(self.genes.iter().filter(|g| g.structural).cloned());
         Genome { genes }
@@ -176,10 +219,14 @@ impl Genome {
             let p = (2.0 / n as f64).max(0.4);
             (p, p)
         };
-        let forced = if new_from > 0 && rng.random_bool(0.7) {
-            rng.random_range(new_from..n)
+        // Force at least one gene that can actually move (imported genes are fixed in
+        // stage 1), preferring genes that are new in this stage.
+        let mutable: Vec<usize> = (0..n).filter(|&i| out.genes[i].is_mutable(spec)).collect();
+        let fresh: Vec<usize> = mutable.iter().copied().filter(|&i| i >= new_from).collect();
+        let forced = if new_from > 0 && !fresh.is_empty() && rng.random_bool(0.7) {
+            fresh[rng.random_range(0..fresh.len())]
         } else {
-            rng.random_range(0..n)
+            mutable[rng.random_range(0..mutable.len())]
         };
         for (i, gene) in out.genes.iter_mut().enumerate() {
             let p = if i >= new_from { p_new } else { p_old };
@@ -206,6 +253,7 @@ impl Genome {
                 freq_range: (80.0, 14_000.0),
                 q_range: (1.5, 6.0),
                 structural: true,
+                seed: None,
             };
             gene.filter.gain_db = normal(rng) * 2.5 * scale.max(0.5);
             gene.clamp();
@@ -257,7 +305,7 @@ impl Genome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::curve::perceptual_distance;
+    use crate::curve::{perceptual_distance, response_curve};
     use rand::SeedableRng;
 
     #[test]
@@ -272,6 +320,46 @@ mod tests {
         assert_eq!(g1.genes.len(), 7);
         assert!(perceptual_distance(&g.curve(), &g1.curve()) < 1e-9);
         assert!(perceptual_distance(&g.curve(), &g2.curve()) < 1e-9);
+    }
+
+    #[test]
+    fn imported_filters_are_fixed_then_freed_stage_by_stage() {
+        let start = [
+            Filter::new(FilterKind::Peak, 6500.0, -4.0, 4.0),
+            Filter::new(FilterKind::LowShelf, 90.0, 5.0, 0.7),
+        ];
+        let mut rng = Rng::seed_from_u64(4);
+        let base = Genome::seeded(0, &start);
+        assert!(perceptual_distance(&base.curve(), &response_curve(&start)) < 1e-9);
+
+        let mut g = base.clone();
+        for _ in 0..100 {
+            g = g.mutate(&STAGES[0], 1.0, &mut rng);
+        }
+        let seeds: Vec<Filter> = g.genes.iter().filter(|x| x.seed.is_some()).map(|x| x.filter).collect();
+        assert_eq!(seeds, start, "stage 1 must not touch imported filters");
+
+        let mut g = g.extend_to_stage(1);
+        for _ in 0..100 {
+            g = g.mutate(&STAGES[1], 1.0, &mut rng);
+        }
+        let s: Vec<&Gene> = g.genes.iter().filter(|x| x.seed.is_some()).collect();
+        assert_eq!(s.len(), 2);
+        assert!(s.iter().any(|x| x.filter.gain_db != x.seed.unwrap().gain_db));
+        assert!(s.iter().all(|x| x.filter.freq == x.seed.unwrap().freq));
+        assert!(s[0].filter.gain_db >= -7.0 && s[0].filter.gain_db <= 3.0);
+
+        let mut g = g.extend_to_stage(2);
+        for _ in 0..100 {
+            g = g.mutate(&STAGES[2], 1.0, &mut rng);
+        }
+        let s: Vec<&Gene> = g.genes.iter().filter(|x| x.seed.is_some()).collect();
+        assert_eq!(s.len(), 2);
+        assert!(s.iter().any(|x| x.filter.freq != x.seed.unwrap().freq));
+        for x in s {
+            let r = x.filter.freq / x.seed.unwrap().freq;
+            assert!(r > 0.79 && r < 1.26, "{r}");
+        }
     }
 
     #[test]
