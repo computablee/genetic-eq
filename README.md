@@ -5,7 +5,7 @@ unlabelled, loudness-matched EQs, A and B, and say which you prefer. Each answer
 an evolving population of EQs. When you're happy, the app verifies the result blind
 against no EQ and exports it for Equalizer APO and other parametric EQ hosts.
 
-## Running
+## Building and running
 
 Requires Rust (stable). On macOS with Homebrew's keg-only `rustup`:
 
@@ -13,12 +13,38 @@ Requires Rust (stable). On macOS with Homebrew's keg-only `rustup`:
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 ```
 
+Build the app:
+
 ```bash
-cargo run --release -p geq-app
+cargo app
 ```
 
-The app plays through the default output device. Use `--release`: decoding and
+On macOS this produces `target/release/Genetic EQ.app` (with an icon and an ad-hoc
+code signature), which you can double-click, drag to the Dock, or install into
+`~/Applications`:
+
+```bash
+cargo app --install
+```
+
+On Windows and Linux, `cargo app` builds the release executable (`target/release/geq-app`,
+`.exe` on Windows; no console window in release builds). `cargo app` is an alias for a
+small `xtask` helper: Cargo has no post-build hooks, so plain `cargo build` can't create
+the bundle.
+
+For development: `cargo run --release -p geq-app`. Use `--release`: decoding and
 resampling whole tracks is slow in debug builds.
+
+### Platforms
+
+| | macOS | Windows | Linux |
+|---|---|---|---|
+| Tuning app (UI, playback, decoding, export) | Built and run | Type-checks (`cargo check --target x86_64-pc-windows-msvc`), not yet run | Should work; needs `libasound2-dev` (ALSA) to build; untested |
+| Double-clickable bundle | `.app` via `cargo app` | plain `.exe` | plain binary |
+| Applying the EQ system-wide | Planned (Core Audio process taps); for now a third-party EQ app | Equalizer APO / Peace | EasyEffects / CamillaDSP |
+
+Everything is pure Rust (eframe/egui, cpal, symphonia, rfd) except each OS's own audio
+and windowing system.
 
 ## Using it
 
@@ -32,7 +58,9 @@ resampling whole tracks is slow in debug builds.
    Peace parametric `.txt` (`PK`, `LSC`/`HSC`, `LS`/`HS`, `BW Oct` widths) or a Genetic
    EQ `.json`. Its filters stay fixed in stage 1 while broad balance is tuned on top,
    become adjustable ±3 dB (down to 0) in stage 2, and can shift up to a third of an
-   octave and change Q in stage 3. GraphicEQ files can't be imported yet.
+   octave and change Q in stage 3. Tick **Keep imported filters exactly as they are** to
+   lock them, e.g. peak fixes you trust from sine sweeps. Either way, new filters are added
+   around them. GraphicEQ files can't be imported yet.
 4. **Compare.** Switch between A and B as often as you like (`A`, `B`, `Space`), then
    answer:
    - `1` prefer A, `2` prefer B
@@ -96,6 +124,7 @@ system-wide mode using Core Audio process taps (macOS 14.2+) is a planned follow
 ## Development
 
 ```text
+xtask/        `cargo app`: release build + macOS .app bundle (icon, Info.plist, signing)
 crates/
   geq-core/   DSP (RBJ biquads), curves & loudness, genome & stages, Bradley–Terry,
               the evolutionary session, exporters. No audio I/O; fully unit-tested.
@@ -127,5 +156,5 @@ Last measured (champion's distance from the ideal relative to flat, lower is bet
 
 Starting from an imported EQ (simulated sharp-ish listener whose ideal includes a narrow
 7 kHz dip that the imported EQ already fixes, Short session): from flat 0.44, the
-imported EQ alone 0.59, refined from it 0.36. A wrong filter in an imported EQ is only
+imported EQ alone 0.59, refined from it 0.36, locked and built around 0.33. A wrong filter in an imported EQ is only
 partly corrected: 0.45 → 0.32 over a Medium session.
