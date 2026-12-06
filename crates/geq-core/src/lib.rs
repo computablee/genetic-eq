@@ -7,4 +7,5 @@ pub mod dsp;
 pub mod evolution;
 pub mod export;
 pub mod genome;
+pub mod import;
 pub mod rng;

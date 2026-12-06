@@ -28,14 +28,19 @@ resampling whole tracks is slow in debug builds.
 2. **Choose a session length:** Short (~20 min, 80 comparisons), Medium (~40 min, 160),
    Long (~60 min, 240, fine across several sittings) or Endless. The session is saved
    after every answer and can be resumed.
-3. **Compare.** Switch between A and B as often as you like (`A`, `B`, `Space`), then
+3. **Optionally, start from an EQ you already have.** Import an Equalizer APO / AutoEQ /
+   Peace parametric `.txt` (`PK`, `LSC`/`HSC`, `LS`/`HS`, `BW Oct` widths) or a Genetic
+   EQ `.json`. Its filters stay fixed in stage 1 while broad balance is tuned on top,
+   become adjustable ±3 dB (down to 0) in stage 2, and can shift up to a third of an
+   octave and change Q in stage 3. GraphicEQ files can't be imported yet.
+4. **Compare.** Switch between A and B as often as you like (`A`, `B`, `Space`), then
    answer:
    - `1` prefer A, `2` prefer B
    - `3` **different, no preference**: you hear a difference but like both equally
    - `4` **can't hear a difference**
-4. **Verify** the winner against no EQ: 5 blind preference trials, then a 10-trial ABX
+5. **Verify** the winner against no EQ: 5 blind preference trials, then a 10-trial ABX
    test with the probability of having scored that well by guessing.
-5. **Export** to:
+6. **Export** to:
    - Equalizer APO / Peace / AutoEQ `ParametricEQ.txt` (`LSC`/`PK`/`HSC` filters + preamp)
    - `GraphicEQ:` (Equalizer APO, Wavelet)
    - CamillaDSP (v3) YAML
@@ -119,3 +124,8 @@ Last measured (champion's distance from the ideal relative to flat, lower is bet
 | Medium (160) | 0.35 | 0.34 |
 | Long (240) | 0.36 | 0.26 |
 | Endless (400) | 0.34 | 0.21 |
+
+Starting from an imported EQ (simulated sharp-ish listener whose ideal includes a narrow
+7 kHz dip that the imported EQ already fixes, Short session): from flat 0.44, the
+imported EQ alone 0.59, refined from it 0.36. A wrong filter in an imported EQ is only
+partly corrected: 0.45 → 0.32 over a Medium session.

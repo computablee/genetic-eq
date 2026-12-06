@@ -188,6 +188,76 @@ fn a_reliable_listener_is_measured_as_consistent() {
     assert_eq!(ok, total);
 }
 
+/// The listener's ideal has broad balance plus a narrow 7 kHz dip, the kind of thing a
+/// hobbyist finds with a sine sweep but a short blind search struggles to discover.
+fn ideal_with_narrow_dip() -> Vec<Filter> {
+    let mut f = bassy_dip();
+    f.push(Filter::new(Peak, 7000.0, -4.0, 5.0));
+    f
+}
+
+/// "Their own EQ": the narrow dip nailed, broad balance only roughly right.
+fn hand_made_eq() -> Vec<Filter> {
+    vec![Filter::new(LowShelf, 105.0, 2.0, 0.71), Filter::new(Peak, 7000.0, -4.0, 5.0)]
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+#[test]
+fn starting_from_a_hand_made_eq_beats_starting_flat() {
+    let (mut from_flat, mut from_seed, mut seed_start) = (vec![], vec![], vec![]);
+    for seed in 0..10u64 {
+        for start in [vec![], hand_made_eq()] {
+            let mut listener = FakeListener::new(&[&ideal_with_narrow_dip()], seed);
+            listener.jnd = 0.2;
+            listener.noise = 0.12;
+            listener.indifference = 0.06;
+            let mut s = Session::with_start(Config::default(), Some(seed), &start);
+            let flat = -listener.utility(&response_curve(&[]));
+            if !start.is_empty() {
+                seed_start.push(-listener.utility(&response_curve(&start)) / flat);
+            }
+            run(&mut s, &mut listener, Length::Short.total().unwrap());
+            let r = -listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat;
+            if start.is_empty() { from_flat.push(r) } else { from_seed.push(r) }
+        }
+    }
+    let (flat, seeded, start) = (median(from_flat), median(from_seed), median(seed_start));
+    println!("Short session: from flat {flat:.2}, hand-made EQ alone {start:.2}, refined from it {seeded:.2}");
+    assert!(seeded < start, "refining didn't improve on the hand-made EQ");
+    assert!(seeded < flat, "starting from the hand-made EQ didn't beat starting flat");
+}
+
+#[test]
+fn a_wrong_imported_filter_gets_corrected() {
+    let (mut before, mut after, mut gains) = (vec![], vec![], vec![]);
+    for seed in 0..10u64 {
+        let mut listener = FakeListener::new(&[&bassy_dip()], seed);
+        (listener.jnd, listener.noise, listener.indifference) = (0.2, 0.12, 0.06);
+        let mut start = bassy_dip();
+        start.push(Filter::new(Peak, 2000.0, 4.0, 3.0)); // not in the ideal
+        let flat = -listener.utility(&response_curve(&[]));
+        before.push(-listener.utility(&response_curve(&start)) / flat);
+        let config = Config { length: Length::Medium, ..Config::default() };
+        let mut s = Session::with_start(config, Some(seed), &start);
+        run(&mut s, &mut listener, Length::Medium.total().unwrap());
+        let best = s.candidate(s.leaders()[0].id);
+        after.push(-listener.utility(&best.curve) / flat);
+        gains.push(
+            best.genome.genes.iter().find(|g| g.seed.is_some_and(|f| f.freq == 2000.0)).unwrap().filter.gain_db,
+        );
+    }
+    let (b, a, g) = (median(before), median(after), median(gains));
+    println!("wrong +4 dB filter: distance {b:.2} -> {a:.2} after a Medium session; its gain median {g:+.1} dB");
+    // The search may turn the filter down or counter it with neighbouring filters;
+    // what matters is that the result sounds closer to the ideal. Measured: 0.45 -> 0.32,
+    // so a wrong imported filter is only partly corrected within a Medium session.
+    assert!(a < 0.8 * b, "only got from {b:.2} to {a:.2}");
+}
+
 /// Not a pass/fail test: prints how close the champion gets for each session length,
 /// averaged over seeds, for a typical and a sharp-eared listener. Run when tuning:
 /// `cargo test -p geq-core --release --test fake_listener -- --ignored --nocapture`
