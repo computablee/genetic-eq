@@ -20,6 +20,9 @@ struct FakeListener {
     indifference: f64,
     /// Standard deviation of judgement noise (dB of utility).
     noise: f64,
+    /// Judge by mean absolute (unweighted) deviation instead of the app's perceptual
+    /// distance, so the search's model of distance isn't exactly the listener's.
+    l1: bool,
     rng: Rng,
 }
 
@@ -30,11 +33,15 @@ impl FakeListener {
             jnd: 0.4,
             indifference: 0.15,
             noise: 0.25,
+            l1: false,
             rng: Rng::seed_from_u64(seed ^ 0x5eed),
         }
     }
 
     fn distances(&self, curve: &[f64]) -> Vec<f64> {
+        if self.l1 {
+            return self.ideals.iter().map(|i| l1_distance(curve, i)).collect();
+        }
         self.ideals.iter().map(|i| perceptual_distance(curve, i)).collect()
     }
 
@@ -74,6 +81,12 @@ fn run(session: &mut Session, listener: &mut FakeListener, n: usize) {
         let ans = listener.answer(&a, &b);
         session.answer(ans);
     }
+}
+
+fn l1_distance(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len() as f64;
+    let mean = a.iter().zip(b).map(|(x, y)| x - y).sum::<f64>() / n;
+    a.iter().zip(b).map(|(x, y)| (x - y - mean).abs()).sum::<f64>() / n * 1.25
 }
 
 fn bassy_dip() -> Vec<Filter> {
@@ -308,3 +321,69 @@ fn benchmark_lengths() {
     }
 }
 
+
+/// Experimental: preferential Bayesian optimisation vs the evolutionary search, same
+/// listeners, seeds and stage budgets. Prints champion/flat distance every 20 answers.
+#[test]
+#[ignore]
+fn benchmark_pbo_vs_ga() {
+    use geq_core::pbo::PrefSession;
+    let env = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let seeds = env("GEQ_SEEDS", 16.0) as u64;
+    let beta = env("GEQ_BETA", 2.0);
+    let l1 = env("GEQ_L1", 0.0) > 0.0;
+    let ideal = match std::env::var("GEQ_IDEAL").as_deref() {
+        Ok("bright") => bright(),
+        _ => bassy_dip(),
+    };
+    // e.g. GEQ_BUDGETS=max,0,0 (stage 1 only) for the search under test.
+    let budgets = |length: Length| -> [usize; 3] {
+        let Ok(v) = std::env::var("GEQ_BUDGETS") else { return length.stage_budget() };
+        let p: Vec<usize> = v.split(',').map(|x| if x == "max" { usize::MAX } else { x.parse().unwrap() }).collect();
+        [p[0], p[1], p[2]]
+    };
+    let lengths: Vec<Length> = match std::env::var("GEQ_LENGTHS").as_deref() {
+        Ok("short") => vec![Length::Short],
+        Ok("medium") => vec![Length::Medium],
+        _ => vec![Length::Short, Length::Medium, Length::Long],
+    };
+    for sharp in [false, true] {
+        for &length in &lengths {
+            let total = length.total().unwrap();
+            let steps = total / 20;
+            let (mut ga, mut pbo) = (vec![0.0; steps], vec![0.0; steps]);
+            for seed in 0..seeds {
+                let make = || {
+                    let mut l = FakeListener::new(&[&ideal], seed);
+                    l.l1 = l1;
+                    if sharp {
+                        (l.jnd, l.noise, l.indifference) = (0.15, 0.08, 0.04);
+                    }
+                    l
+                };
+                let (mut l1, mut l2) = (make(), make());
+                let flat = -l1.utility(&response_curve(&[]));
+                let jnd0 = l1.jnd.min(0.35);
+                let mut s = Session::new(Config { length, initial_jnd_db: jnd0, ..Config::default() }, Some(seed));
+                let mut p = PrefSession::new(length, jnd0, Some(seed));
+                p.beta = beta;
+                p.budgets = budgets(length);
+                for k in 0..steps {
+                    run(&mut s, &mut l1, 20);
+                    ga[k] += -l1.utility(&s.candidate(s.leaders()[0].id).curve) / flat;
+                    for _ in 0..20 {
+                        let (a, b) = p.current_pair();
+                        let (a, b) = (a.to_vec(), b.to_vec());
+                        let ans = l2.answer(&a, &b);
+                        p.answer(ans);
+                    }
+                    pbo[k] += -l2.utility(p.champion().1) / flat;
+                }
+            }
+            let fmt = |v: &[f64]| v.iter().map(|x| format!("{:.2}", x / seeds as f64)).collect::<Vec<_>>().join(" ");
+            let who = if sharp { "sharp  " } else { "typical" };
+            println!("{who} {length:?} GA : {}", fmt(&ga));
+            println!("{who} {length:?} PBO: {}", fmt(&pbo));
+        }
+    }
+}

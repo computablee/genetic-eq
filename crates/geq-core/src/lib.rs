@@ -8,4 +8,5 @@ pub mod evolution;
 pub mod export;
 pub mod genome;
 pub mod import;
+pub mod pbo;
 pub mod rng;
