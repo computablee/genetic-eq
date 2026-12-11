@@ -1,8 +1,9 @@
 # Genetic EQ
 
 Find an EQ for your headphones by ear. You listen to your own music through two
-unlabelled, loudness-matched EQs, A and B, and say which you prefer. Each answer steers
-an evolving population of EQs. When you're happy, the app verifies the result blind
+unlabelled, loudness-matched EQs, A and B, and say which you prefer. Each answer refines
+a statistical model of your taste, which picks the most informative next comparison.
+When you're happy, the app verifies the result blind
 against no EQ and exports it for Equalizer APO and other parametric EQ hosts.
 
 ## Building and running
@@ -51,13 +52,17 @@ and windowing system.
 1. **Pick music.** Open a folder (searched recursively) or a single file, then click a
    track. The player has play/pause, a seek bar, an A–B loop and a volume slider.
    Looping a short passage you know well works best.
-2. **Choose a session length:** Short (~20 min, 80 comparisons), Medium (~40 min, 160),
-   Long (~60 min, 240, fine across several sittings) or Endless. The session is saved
-   after every answer and can be resumed.
+2. **Choose a session length.** It also sets how detailed the EQ gets (see the stages
+   below): Short (~20 min, 80 comparisons) tunes the broad tonal balance only, Medium
+   (~40 min, 160) adds bands, Long (~60 min, 240, fine across several sittings) and
+   Endless use all three stages. When a session reaches its planned length you can keep
+   going, which moves on to the more detailed stages. The session is saved after every
+   answer and can be resumed (not across app versions that change the search).
 3. **Optionally, start from an EQ you already have.** Import an Equalizer APO / AutoEQ /
    Peace parametric `.txt` (`PK`, `LSC`/`HSC`, `LS`/`HS`, `BW Oct` widths) or a Genetic
-   EQ `.json`. Its filters stay fixed in stage 1 while broad balance is tuned on top,
-   become adjustable ±3 dB (down to 0) in stage 2, and can shift up to a third of an
+   EQ `.json`. Its filters stay fixed in stage 1 while broad balance is tuned on top (so
+   a Short session always keeps them as they are), become adjustable ±3 dB (down to 0)
+   in stage 2, and can shift up to a third of an
    octave and change Q in stage 3. Tick **Keep imported filters exactly as they are** to
    lock them, e.g. peak fixes you trust from sine sweeps. Either way, new filters are added
    around them. GraphicEQ files can't be imported yet.
@@ -83,39 +88,45 @@ and windowing system.
 
 ## How the search works
 
-The search space grows in stages, so early comparisons only decide broad questions:
+The search is *preferential Bayesian optimisation*. A Gaussian-process model of your
+preference is fitted to all your answers so far, and each comparison is chosen to be as
+useful as possible:
 
-| Stage | Genes | Default share (Short) |
-|---|---|---|
-| 1. Tonal balance | Low-shelf, presence peak, high-shelf gains | 25 answers |
-| 2. Regions | + warmth, midrange, harshness and sibilance peaks (gain, nearby frequency) | 30 |
-| 3. Refinement | Frequencies and Qs unlocked; up to 3 narrow peaks can be added or removed | 25 |
-
-Each stage starts from the previous winners with the new genes at 0 dB, so they sound
-the same and keep their ratings. Within a generation:
-
-- **Every A/B answer is a tournament result.** All answers feed one Bradley–Terry model,
-  so ratings persist across generations and stages.
-- **Each child is compared with the leader it descends from.** A child that beats the
-  leader head-to-head takes over ("king of the hill"), even if the leader has a higher
-  overall rating from beating many weak candidates. An upset is confirmed with an
-  immediate rematch, so one lucky answer can't dethrone a leader.
-- **"No difference"** merges the two candidates and teaches the app your hearing
-  threshold (JND). Mutations are always at least that big, so you're never asked to
-  compare things you can't hear apart.
-- **"No preference"** is a genuine tie. Candidates are grouped into species by how
-  different they sound, and every species whose leader isn't clearly worse survives.
-  Different-sounding EQs you like equally evolve side by side rather than being
-  averaged together. (cf. Harman's finding that listeners split into groups that
-  prefer quite different targets.)
-- **Mutation size** follows the 1/5th success rule per child, and genes new to a
-  stage mutate more often than already-tuned ones. After stage 1, a fifth of the
-  children only re-adjust genes from earlier stages, so the bass, presence and treble
-  balance found first keeps being questioned as the rest of the EQ changes.
-- **Parameter limits reflect** rather than clamp: a mutation that would overshoot a
-  gain, frequency or Q limit bounces back inside, so values don't pile up at the edges.
+- **The model works on how EQs sound, not on their settings.** It treats two EQs as
+  similar when their response curves are close (weighted RMS difference, overall level
+  ignored), so it can predict how much you'd like an EQ you haven't heard, and how sure
+  it is. Answers are probit (Thurstone) comparisons; the posterior is a Laplace
+  approximation (Chu & Ghahramani 2005), with hyperparameters chosen by evidence.
+- **A is the best EQ so far; B is the most promising untried one:** the highest
+  predicted preference plus 2× its uncertainty, among variations of A and of other good
+  candidates and some broader samples. B always differs from A by more than your
+  hearing threshold.
+- **"Can't hear a difference"** is a tie and teaches the app your hearing threshold
+  (JND).
+- **"No preference"** is a genuine tie. EQs that sound clearly different but are rated
+  about as good as the best are offered as separate profiles at the end, and about a
+  third of comparisons go to developing such an alternative or comparing it directly
+  with the best. (cf. Harman's finding that listeners split into groups that prefer
+  quite different targets.)
 - Every tenth or so comparison repeats an earlier one with A and B swapped, to measure
   how consistent your answers are.
+
+The search space grows in stages, so early comparisons only decide broad questions:
+
+| Stage | Adjustable | Short | Medium | Long |
+|---|---|---|---|---|
+| 1. Tonal balance | Bass and treble shelf level and slope (Q), presence peak level | 80 | 60 | 50 |
+| 2. Bands | + warmth, midrange, harshness and sibilance peaks (level, nearby frequency) | – | 100 | 90 |
+| 3. Refinement | Frequencies and Qs unlocked; up to 3 narrow peaks can be added or removed | – | – | 100 |
+
+A new stage starts with its new filters at 0 dB, so every EQ heard so far sounds the
+same and the model carries over unchanged. Later stages keep re-adjusting earlier
+filters too, so e.g. the bass level found first stays open to revision. Parameter
+limits reflect rather than clamp, so values don't pile up at the edges.
+
+The project started as a genetic algorithm (hence the name). Against the simulated
+listener below, the model-based search got the same quality in about a third of the
+comparisons; the GA is in the git history.
 
 Every candidate is **loudness matched** on the actual track: the gain is computed from
 the track's long-term spectrum, weighted with BS.1770 K-weighting. All chains carry
@@ -135,8 +146,9 @@ system-wide mode using Core Audio process taps (macOS 14.2+) is a planned follow
 ```text
 xtask/        `cargo app`: release build + macOS .app bundle (icon, Info.plist, signing)
 crates/
-  geq-core/   DSP (RBJ biquads), curves & loudness, genome & stages, Bradley–Terry,
-              the evolutionary session, exporters. No audio I/O; fully unit-tested.
+  geq-core/   DSP (RBJ biquads), curves & loudness, EQ parametrisation & stages, the
+              Gaussian-process preference model, the search session, importers and
+              exporters. No audio I/O; fully unit-tested.
   geq-app/    eframe/egui UI, symphonia decoding, sinc resampling, cpal playback.
 ```
 

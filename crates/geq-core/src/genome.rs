@@ -1,9 +1,9 @@
 //! The EQ genome and the staged ("complexifying") search space.
 //!
-//! Stage 1 only moves three broad gains, stage 2 adds region peaks, stage 3 frees
-//! frequency and Q and lets structural mutation add narrow peaks. Each stage starts from
-//! the previous stage's winners with the new genes at 0 dB, so they sound identical
-//! and keep their ratings.
+//! Stage 1 only moves the broad tonal balance (bass and treble shelves with their
+//! slopes, and a presence peak), stage 2 adds region peaks, stage 3 frees frequency and
+//! Q and lets structural mutation add narrow peaks. Each stage starts from the previous
+//! stage's candidates with the new genes at 0 dB, so they sound identical.
 
 use crate::curve::response_curve;
 use crate::dsp::{Filter, FilterKind};
@@ -142,10 +142,10 @@ pub struct StageSpec {
 pub const STAGES: [StageSpec; 3] = [
     StageSpec {
         name: "Tonal balance",
-        description: "Bass, presence and treble levels only.",
+        description: "Bass and treble shelves (level and slope) and presence.",
         gain_sigma: 2.0,
         freq_sigma_oct: 0.0,
-        q_sigma_log2: 0.0,
+        q_sigma_log2: 0.3,
         max_structural: 0,
         new_from: 0,
     },
@@ -154,7 +154,7 @@ pub const STAGES: [StageSpec; 3] = [
         description: "Adds warmth, midrange, harshness and sibilance bands.",
         gain_sigma: 1.6,
         freq_sigma_oct: 0.2,
-        q_sigma_log2: 0.0,
+        q_sigma_log2: 0.3,
         max_structural: 0,
         new_from: 3,
     },
@@ -169,13 +169,18 @@ pub const STAGES: [StageSpec; 3] = [
     },
 ];
 
+/// Shelf Q range: 0.5 is a gentle slope, 0.71 Butterworth, 1.0 slightly steeper with a
+/// small overshoot.
+const SHELF_Q: (f64, f64) = (0.5, 1.0);
+
 /// The non-structural genes that exist at `stage` (0-based), with their ranges.
 fn template(stage: usize) -> Vec<Gene> {
     use FilterKind::*;
     let mut g = vec![
-        Gene::fixed(LowShelf, 105.0, 0.71, (-6.0, 6.0)),
+        // Shelf slope (Q) is free from the start: it's part of the broad balance.
+        Gene::fixed(LowShelf, 105.0, 0.71, (-6.0, 6.0)).with_ranges((105.0, 105.0), SHELF_Q),
         Gene::fixed(Peak, 3000.0, 0.8, (-5.0, 5.0)),
-        Gene::fixed(HighShelf, 6000.0, 0.71, (-6.0, 6.0)),
+        Gene::fixed(HighShelf, 6000.0, 0.71, (-6.0, 6.0)).with_ranges((6000.0, 6000.0), SHELF_Q),
     ];
     if stage >= 1 {
         g.extend([
@@ -187,9 +192,9 @@ fn template(stage: usize) -> Vec<Gene> {
     }
     if stage >= 2 {
         let unlock = [
-            ((60.0, 200.0), (0.5, 1.0)),
+            ((60.0, 200.0), SHELF_Q),
             ((2000.0, 4500.0), (0.5, 1.5)),
-            ((4000.0, 12_000.0), (0.5, 1.0)),
+            ((4000.0, 12_000.0), SHELF_Q),
             ((150.0, 400.0), (0.7, 3.0)),
             ((600.0, 1800.0), (0.7, 3.0)),
             ((3000.0, 6500.0), (0.7, 4.0)),
