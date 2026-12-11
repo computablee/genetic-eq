@@ -104,9 +104,10 @@ useful as possible:
 - **"Can't hear a difference"** is a tie and teaches the app your hearing threshold
   (JND).
 - **"No preference"** is a genuine tie. EQs that sound clearly different but are rated
-  about as good as the best are offered as separate profiles at the end, and about a
-  third of comparisons go to developing such an alternative or comparing it directly
-  with the best. (cf. Harman's finding that listeners split into groups that prefer
+  about as good as the best are offered as separate profiles at the end (up to three).
+  In stage 1, about 30% of comparisons go to finding and developing such an
+  alternative or comparing it directly with the best; later stages only keep refining
+  alternatives that already exist (10%), so they don't slow down the main result. (cf. Harman's finding that listeners split into groups that prefer
   quite different targets.)
 - Every tenth or so comparison repeats an earlier one with A and B swapped, to measure
   how consistent your answers are.
@@ -125,8 +126,8 @@ filters too, so e.g. the bass level found first stays open to revision. Paramete
 limits reflect rather than clamp, so values don't pile up at the edges.
 
 The project started as a genetic algorithm (hence the name). Against the simulated
-listener below, the model-based search got the same quality in about a third of the
-comparisons; the GA is in the git history.
+listener below, the model-based search reaches the GA's final quality in a third or
+less of the comparisons, and ends well ahead of it; the GA is in the git history.
 
 Every candidate is **loudness matched** on the actual track: the gain is computed from
 the track's long-term spectrum, weighted with BS.1770 K-weighting. All chains carry
@@ -166,18 +167,26 @@ cargo test -p geq-core --release --test fake_listener -- --ignored --nocapture
 ```
 
 Last measured (champion's distance from the ideal relative to flat, lower is better;
-"typical" listener is fairly noisy):
+the "typical" listener is fairly noisy; 16 sessions each, ±0.03 between runs is noise):
 
-| Length | Typical listener | Sharp listener |
-|---|---|---|
-| Short (80) | 0.44 | 0.40 |
-| Medium (160) | 0.42 | 0.30 |
-| Long (240) | 0.35 | 0.27 |
-| Endless (400) | 0.35 | 0.23 |
+| Length | Ideal with a dip: typical | sharp | Shelves-only ideal: typical | sharp | GA, ideal with a dip: typical | sharp |
+|---|---|---|---|---|---|---|
+| Short (80) | 0.34 | 0.32 | 0.15 | 0.07 | 0.44 | 0.40 |
+| Medium (160) | 0.23 | 0.15 | 0.16 | 0.08 | 0.42 | 0.30 |
+| Long (240) | 0.25 | 0.13 | 0.16 | 0.08 | 0.35 | 0.27 |
+| Endless (400) | 0.24 | 0.12 | 0.16 | 0.07 | 0.35 | 0.23 |
 
-Single runs of 10 sessions each; differences of ±0.05 between runs are noise.
+Short sessions can't fix the 4.5 kHz dip in the first ideal (only stage 2 has the
+filter for it), which is why a sharp listener gains a lot from Medium. When the
+simulated listener judges by a different distance than the model uses, the results are
+similar or better (e.g. Medium 0.19 / 0.10).
 
 Starting from an imported EQ (simulated sharp-ish listener whose ideal includes a narrow
-7 kHz dip that the imported EQ already fixes, Short session): from flat 0.39, the
-imported EQ alone 0.59, refined from it 0.35, locked and built around 0.31. A wrong
-filter in an imported EQ is only partly corrected: 0.45 → 0.31 over a Medium session.
+7 kHz dip that the imported EQ already fixes, Short session): from flat 0.43, the
+imported EQ alone 0.59, refined from it 0.29, locked and built around 0.29 (the same,
+since a Short session keeps imported filters fixed). A wrong +4 dB filter in an
+imported EQ is mostly corrected: 0.45 → 0.19 over a Medium session.
+
+With two very different ideals the listener likes equally, both are offered as profiles
+at the end in about 1 in 6 Short sessions; with a single ideal, an extra profile is
+almost never offered (1 in 16 sessions or fewer).

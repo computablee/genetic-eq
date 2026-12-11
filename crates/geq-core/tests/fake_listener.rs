@@ -332,3 +332,62 @@ fn benchmark_lengths() {
     }
 }
 
+
+/// Not a pass/fail test: how often the profiles offered at the end match the listener.
+/// With two equally liked, very different ideals: how often a profile ends near each.
+/// With one ideal: how often extra profiles appear, and how much worse they really are.
+/// `GEQ_LATER=x` overrides `profile_share_later`.
+#[test]
+#[ignore]
+fn profiles_report() {
+    let later: Option<f64> = std::env::var("GEQ_LATER").ok().and_then(|v| v.parse().ok());
+    let config = |length| {
+        let mut c = Config { length, ..Config::default() };
+        if let Some(l) = later {
+            c.profile_share_later = l;
+        }
+        c
+    };
+    for length in [Length::Short, Length::Medium, Length::Long] {
+        let total = length.total().unwrap();
+        let seeds = 24u64;
+        let (mut both, mut counts) = (0, [0usize; 4]);
+        for seed in 0..seeds {
+            let mut listener = FakeListener::new(&[&warm(), &bright()], seed);
+            let mut s = Session::new(config(length), Some(100 + seed));
+            run(&mut s, &mut listener, total);
+            let flat = listener.distances(&response_curve(&[]));
+            let mut near = [false; 2];
+            for l in s.leaders() {
+                let c = &s.candidate(l.id).curve;
+                let i = listener.nearest(c);
+                near[i] |= listener.distances(c)[i] < 0.6 * flat[i];
+            }
+            both += (near[0] && near[1]) as usize;
+            counts[s.leaders().len()] += 1;
+        }
+        println!("{length:?}: two ideals: both offered in {both}/{seeds}; profiles offered 1/2/3: {:?}", &counts[1..]);
+
+        for (name, ideal) in [("bassy_dip", bassy_dip()), ("bright", bright())] {
+            let (mut extra, mut gaps) = (0, vec![]);
+            for seed in 0..16u64 {
+                let mut listener = FakeListener::new(&[&ideal], seed);
+                let mut s = Session::new(config(length), Some(seed));
+                run(&mut s, &mut listener, total);
+                let flat = -listener.utility(&response_curve(&[]));
+                let leaders = s.leaders();
+                let champ = -listener.utility(&s.candidate(leaders[0].id).curve) / flat;
+                if leaders.len() > 1 {
+                    extra += 1;
+                    for l in &leaders[1..] {
+                        gaps.push(-listener.utility(&s.candidate(l.id).curve) / flat - champ);
+                    }
+                }
+            }
+            let mean_gap = if gaps.is_empty() { 0.0 } else { gaps.iter().sum::<f64>() / gaps.len() as f64 };
+            println!(
+                "{length:?}: one ideal ({name}): extra profiles in {extra}/16 sessions; they're on average {mean_gap:.2} (of flat's distance) further from the ideal than the best"
+            );
+        }
+    }
+}

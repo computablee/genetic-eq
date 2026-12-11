@@ -104,9 +104,13 @@ pub struct Config {
     pub consistency_every: usize,
     /// Weight of uncertainty when choosing what to compare next.
     pub exploration: f64,
-    /// Share of comparisons spent finding and developing alternative profiles
-    /// (different-sounding EQs liked about as much as the best).
+    /// Share of comparisons in stage 1 spent finding and developing alternative profiles
+    /// (different-sounding EQs liked about as much as the best). Stage 1 is where such
+    /// differences live: more or less bass, a brighter or darker top.
     pub profile_share: f64,
+    /// Share in later stages, spent only on refining alternatives that already exist
+    /// (no new ones are searched for), so they keep up with the best as it gets refined.
+    pub profile_share_later: f64,
 }
 
 impl Default for Config {
@@ -119,6 +123,7 @@ impl Default for Config {
             consistency_every: 10,
             exploration: 2.0,
             profile_share: 0.3,
+            profile_share_later: 0.1,
         }
     }
 }
@@ -542,7 +547,12 @@ impl Session {
     fn make_trial(&mut self) -> Trial {
         let spec = &STAGES[self.stage];
         let leaders = self.leaders();
-        let develop_other = self.rng.random_bool(self.config.profile_share.clamp(0.0, 1.0));
+        let share = match (self.stage, leaders.len()) {
+            (0, _) => self.config.profile_share,
+            (_, 1) => 0.0,
+            _ => self.config.profile_share_later,
+        };
+        let develop_other = self.rng.random_bool(share.clamp(0.0, 1.0));
         let parent = if !develop_other {
             leaders[0].id
         } else if leaders.len() > 1 {
