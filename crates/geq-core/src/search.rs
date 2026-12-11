@@ -23,7 +23,7 @@
 use crate::curve::perceptual_distance;
 use crate::dsp::Filter;
 use crate::genome::{Genome, STAGES, StageSpec};
-use crate::gp::{Fit, k_of, kernel};
+use crate::gp::{Comparison, Fit, k_of, kernel, phi};
 use crate::rng::{self, Rng};
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,15 @@ pub struct Config {
     /// Share in later stages, spent only on refining alternatives that already exist
     /// (no new ones are searched for), so they keep up with the best as it gets refined.
     pub profile_share_later: f64,
+    /// Early stopping: a stage (or the session, in its last stage) is done when, for
+    /// `stop_patience` comparisons in a row, nothing tried had more than a
+    /// `stop_probability` chance of beating the best by `stop_margin` (latent units;
+    /// 0.25 ≈ preferred 57% of the time). Never before `stop_min_answers` in a stage.
+    pub early_stop: bool,
+    pub stop_margin: f64,
+    pub stop_probability: f64,
+    pub stop_patience: usize,
+    pub stop_min_answers: usize,
 }
 
 impl Default for Config {
@@ -124,6 +133,11 @@ impl Default for Config {
             exploration: 2.0,
             profile_share: 0.3,
             profile_share_later: 0.1,
+            early_stop: true,
+            stop_margin: 0.25,
+            stop_probability: 0.1,
+            stop_patience: 15,
+            stop_min_answers: 20,
         }
     }
 }
@@ -136,6 +150,17 @@ pub enum Answer {
     NoPreference,
     /// "I can't hear a difference."
     NoDifference,
+}
+
+impl Answer {
+    /// `Some(true)` if A was preferred, `Some(false)` if B, `None` for the ties.
+    pub fn favours_a(self) -> Option<bool> {
+        match self {
+            Answer::PreferA => Some(true),
+            Answer::PreferB => Some(false),
+            Answer::NoPreference | Answer::NoDifference => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -185,6 +210,8 @@ pub struct Progress {
     pub planned: Option<usize>,
     /// The planned number of comparisons has been reached.
     pub finished: bool,
+    /// The last stage has stopped improving: more answers are unlikely to help much.
+    pub converged: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -210,6 +237,9 @@ pub struct Session {
     /// Model hyperparameters: preference scale and length scale (dB).
     sigma_f: f64,
     ell: f64,
+    /// Comparisons in a row in which nothing promising was left to try.
+    #[serde(default)]
+    quiet: usize,
     /// Pairwise perceptual distances between candidates.
     #[serde(skip)]
     dist: Vec<Vec<f64>>,
@@ -223,6 +253,9 @@ pub struct Session {
 }
 
 const SIGMA_F_GRID: [f64; 4] = [2.0, 4.0, 8.0, 16.0];
+/// Pruning: a filter is removed if the model predicts removing it costs less than this
+/// (latent units; 0.1 ≈ preferred 53% of the time).
+const PRUNE_TOLERANCE: f64 = 0.1;
 const LENGTH_GRID: [f64; 4] = [0.75, 1.25, 2.0, 3.0];
 /// A profile is kept if its rating is within its uncertainty of the best, or within this
 /// much (latent units; 1.0 ≈ losing 76% of the time) once ratings are very certain.
@@ -251,6 +284,7 @@ impl Session {
             consistency: (0, 0),
             sigma_f: 4.0,
             ell: 1.25,
+            quiet: 0,
             dist: vec![],
             fit: None,
             var: vec![],
@@ -330,6 +364,7 @@ impl Session {
             consistency: self.consistency,
             planned: self.config.length.total(),
             finished: self.config.length.total().is_some_and(|t| self.records.len() >= t),
+            converged: self.stage + 1 >= stage_count && self.stage_converged(),
         }
     }
 
@@ -359,6 +394,57 @@ impl Session {
         out.into_iter().map(leader).collect()
     }
 
+    /// This stage has stopped improving: for a while now, nothing worth trying had a
+    /// real chance of beating the best.
+    fn stage_converged(&self) -> bool {
+        self.config.early_stop
+            && self.records.len() - self.stage_start_record >= self.config.stop_min_answers
+            && self.quiet >= self.config.stop_patience
+    }
+
+    /// A copy of a candidate without the filters that don't matter: greedily removes
+    /// (sets to 0 dB) the filter whose removal the model predicts costs least, as long as
+    /// that cost stays under [`PRUNE_TOLERANCE`]. Locked
+    /// imported filters are never removed. Returns the genome and how many were removed.
+    pub fn pruned(&self, id: CandidateId) -> (Genome, usize) {
+        let mut genome = self.candidates[id].genome.clone();
+        let Some(fit) = &self.fit else { return (genome, 0) };
+        let n = fit.f.len();
+        let original = self.candidates[id].curve.clone();
+        let predict = |curve: &[f64]| -> f64 {
+            let k: Vec<f64> = self.candidates[..n]
+                .iter()
+                .map(|o| k_of(perceptual_distance(curve, &o.curve), self.sigma_f, self.ell))
+                .collect();
+            fit.predict(&k, self.sigma_f * self.sigma_f, n).0
+        };
+        let base = predict(&original);
+        let mut removed = 0;
+        loop {
+            let mut best: Option<(f64, usize)> = None;
+            for i in 0..genome.genes.len() {
+                let g = &genome.genes[i];
+                if g.locked || g.filter.gain_db.abs() < 0.05 {
+                    continue;
+                }
+                let mut trial = genome.clone();
+                trial.genes[i].filter.gain_db = 0.0;
+                let cost = base - predict(&trial.curve());
+                if best.is_none_or(|b| cost < b.0) {
+                    best = Some((cost, i));
+                }
+            }
+            match best {
+                Some((cost, i)) if cost <= PRUNE_TOLERANCE => {
+                    genome.genes[i].filter.gain_db = 0.0;
+                    removed += 1;
+                }
+                _ => break,
+            }
+        }
+        (genome, removed)
+    }
+
     /// Posterior standard deviation of the preference *difference* between two heard
     /// candidates. Much smaller than their separate uncertainties when they've been
     /// compared, directly or through others.
@@ -382,7 +468,7 @@ impl Session {
             return t;
         }
         let budget = self.config.length.stage_budget()[self.stage];
-        if self.records.len() - self.stage_start_record >= budget {
+        if self.records.len() - self.stage_start_record >= budget || self.stage_converged() {
             self.advance_stage();
         }
         let t = self.consistency_check().unwrap_or_else(|| self.make_trial());
@@ -398,10 +484,10 @@ impl Session {
 
         if let Some(orig) = trial.check_of {
             // The repeat shows the original pair swapped.
-            let consistent = matches!(
-                (self.records[orig].answer, answer),
-                (Answer::PreferA, Answer::PreferB) | (Answer::PreferB, Answer::PreferA)
-            );
+            let consistent = match (self.records[orig].answer.favours_a(), answer.favours_a()) {
+                (Some(x), Some(y)) => x != y,
+                _ => false,
+            };
             self.consistency.1 += 1;
             self.consistency.0 += consistent as u32;
         } else {
@@ -430,6 +516,7 @@ impl Session {
         }
         self.stage += 1;
         self.stage_start_record = self.records.len();
+        self.quiet = 0;
         self.pending = None;
         // New genes start at 0 dB, so every curve, and therefore the model, is unchanged.
         for c in &mut self.candidates {
@@ -453,7 +540,7 @@ impl Session {
         id
     }
 
-    fn comparisons(&self) -> Vec<(usize, usize, f64)> {
+    fn comparisons(&self) -> Vec<Comparison> {
         self.records
             .iter()
             .map(|r| {
@@ -532,7 +619,7 @@ impl Session {
         let eligible: Vec<usize> = (lo..self.records.len())
             .filter(|&i| {
                 let r = &self.records[i];
-                r.trial.check_of.is_none() && matches!(r.answer, Answer::PreferA | Answer::PreferB)
+                r.trial.check_of.is_none() && r.answer.favours_a().is_some()
             })
             .collect();
         if eligible.is_empty() {
@@ -621,6 +708,9 @@ impl Session {
         let avoid = develop_other.then(|| self.candidates[leaders[0].id].curve.clone());
         let mut best: Option<(f64, Genome)> = None;
         let mut fallback: Option<(f64, Genome)> = None;
+        // (score, kernel row, kernel with the parent) of each scored candidate, for the
+        // early-stopping estimate below.
+        let mut scored: Vec<(f64, Vec<f64>, f64)> = vec![];
         for g in pool {
             let c = g.curve();
             let d_parent = perceptual_distance(&c, &self.candidates[parent].curve);
@@ -642,7 +732,9 @@ impl Session {
                         .map(|o| k_of(perceptual_distance(&c, &o.curve), self.sigma_f, self.ell))
                         .collect();
                     let (mu, var) = fit.predict(&kstar, self.sigma_f * self.sigma_f, n);
-                    mu + self.config.exploration * var.max(0.0).sqrt()
+                    let score = mu + self.config.exploration * var.max(0.0).sqrt();
+                    scored.push((score, kstar, k_of(d_parent, self.sigma_f, self.ell)));
+                    score
                 }
                 None => self.rng.random::<f64>(),
             };
@@ -650,10 +742,32 @@ impl Session {
                 best = Some((score, g));
             }
         }
+        if !develop_other {
+            self.update_quiet(parent, scored);
+        }
         let Some((_, genome)) = best.or(fallback) else {
             return self.make_trial_for_best();
         };
         self.trial_with(parent, genome)
+    }
+
+    /// Early stopping bookkeeping: the chance that the most promising candidates (by
+    /// the acquisition score) beat the best by `stop_margin`.
+    fn update_quiet(&mut self, best: CandidateId, mut scored: Vec<(f64, Vec<f64>, f64)>) {
+        let Some(fit) = &self.fit else { return };
+        let n = fit.f.len();
+        let kss = self.sigma_f * self.sigma_f;
+        let kb: Vec<f64> = (0..n).map(|j| k_of(self.dist[best][j], self.sigma_f, self.ell)).collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let p_improve = scored
+            .iter()
+            .take(10)
+            .map(|(_, kc, kcb)| {
+                let (diff, sd) = fit.predict_pair(kc, kss, &kb, kss, *kcb, n).difference();
+                phi((diff - self.config.stop_margin) / sd)
+            })
+            .fold(0.0, f64::max);
+        self.quiet = if p_improve < self.config.stop_probability { self.quiet + 1 } else { 0 };
     }
 
     /// Fallback when nothing in a pool qualifies: develop the best candidate instead.

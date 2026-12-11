@@ -1,7 +1,7 @@
 //! Build helper. `cargo app` (alias for `cargo xtask app`):
 //!
 //! * builds `geq-app` in release mode;
-//! * on macOS, packages it as `target/release/Genetic EQ.app` (Info.plist, a generated
+//! * on macOS, packages it as `target/release/MLEQ.app` (Info.plist, a generated
 //!   icon, ad-hoc code signature) so it can be launched from Finder or the Dock;
 //! * with `--install` (macOS), also copies the app into `~/Applications`.
 //!
@@ -10,8 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
-const APP_NAME: &str = "Genetic EQ";
-const BUNDLE_ID: &str = "local.genetic-eq";
+const APP_NAME: &str = "MLEQ";
+const BUNDLE_ID: &str = "local.mleq";
 const BIN: &str = "geq-app";
 
 fn main() {

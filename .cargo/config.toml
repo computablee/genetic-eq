@@ -1,5 +1,5 @@
 [alias]
-# `cargo app`: release build, plus a double-clickable "Genetic EQ.app" on macOS.
+# `cargo app`: release build, plus a double-clickable "MLEQ.app" on macOS.
 # `cargo app --install` also copies it to ~/Applications.
 app = "run --quiet --package xtask -- app"
 xtask = "run --quiet --package xtask --"
