@@ -22,6 +22,7 @@ pub(crate) fn k_of(d: f64, sf: f64, ell: f64) -> f64 {
     sf * sf * (-d * d / (2.0 * ell * ell)).exp()
 }
 
+#[cfg(test)]
 pub(crate) fn kernel(dist: &[Vec<f64>], n: usize, sf: f64, ell: f64) -> Vec<f64> {
     let mut k = vec![0.0; n * n];
     for i in 0..n {

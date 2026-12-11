@@ -19,11 +19,20 @@
 //!   hearing threshold.
 //! * Every so often an earlier comparison is repeated with A and B swapped, to measure
 //!   how consistent the answers are. The repeat is used as data too.
+//! * **Songs.** Each recording has its own tonal quirks (it was mixed on different
+//!   speakers and headphones), so what sounds best changes from song to song. When the
+//!   app says which song each answer was given on ([`Session::set_song`]), the model
+//!   splits the preference into a part shared by all songs and a per-song part:
+//!   `g(eq, song) = f(eq) + h_song(eq)`, with `h` independent between songs. How much
+//!   songs matter is learned from the answers. Everything the session reports and
+//!   exports is the shared part `f`: what you like across your music, with each
+//!   recording's quirks averaged out. The session also asks for a change of song every
+//!   so often, so the shared part sees several recordings.
 
 use crate::curve::perceptual_distance;
 use crate::dsp::Filter;
 use crate::genome::{Genome, STAGES, StageSpec};
-use crate::gp::{Comparison, Fit, k_of, kernel, phi};
+use crate::gp::{Comparison, Fit, k_of, phi};
 use crate::rng::{self, Rng};
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -120,6 +129,11 @@ pub struct Config {
     pub stop_probability: f64,
     pub stop_patience: usize,
     pub stop_min_answers: usize,
+    /// Model a per-song part of the preference (see the module docs). Only matters when
+    /// answers are given on more than one song.
+    pub per_song: bool,
+    /// Suggest switching songs after this many answers on the same one (0 = never).
+    pub switch_song_every: usize,
 }
 
 impl Default for Config {
@@ -138,6 +152,8 @@ impl Default for Config {
             stop_probability: 0.1,
             stop_patience: 15,
             stop_min_answers: 20,
+            per_song: true,
+            switch_song_every: 12,
         }
     }
 }
@@ -172,12 +188,29 @@ pub struct Trial {
     pub check_of: Option<usize>,
 }
 
+/// How the listener got to an answer, measured by the app. Recorded for later analysis
+/// (e.g. whether quick answers are more reliable than slow ones); not used by the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Listening {
+    /// Seconds of actual listening: playing, not paused, scrubbing or loading.
+    pub seconds: f64,
+    /// Times the listener switched between A and B.
+    pub switches: u32,
+    /// The song was changed (or scrubbed through) while deciding.
+    pub fiddled: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub trial: Trial,
     pub answer: Answer,
     pub distance_db: f64,
     pub stage: usize,
+    /// The song the answer was given on (index into the session's songs).
+    #[serde(default)]
+    pub song: Option<usize>,
+    #[serde(default)]
+    pub listening: Option<Listening>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +245,15 @@ pub struct Progress {
     pub finished: bool,
     /// The last stage has stopped improving: more answers are unlikely to help much.
     pub converged: bool,
+    /// Different songs answered on so far.
+    pub songs: usize,
+    /// Answers in a row on the current song.
+    pub answers_on_song: usize,
+    /// Time to switch to a different song.
+    pub switch_song: bool,
+    /// How much preferences differ between songs, relative to the shared preference
+    /// (0 = not at all, 1 = as much as the shared part itself).
+    pub song_effect: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,12 +282,28 @@ pub struct Session {
     /// Comparisons in a row in which nothing promising was left to try.
     #[serde(default)]
     quiet: usize,
+    /// Songs answers were given on (as identified by the app, e.g. file paths).
+    #[serde(default)]
+    songs: Vec<String>,
+    #[serde(default)]
+    current_song: Option<usize>,
+    #[serde(default)]
+    answers_on_song: usize,
+    /// Scale of the per-song part of the preference, relative to `sigma_f`.
+    #[serde(default = "default_song_ratio")]
+    song_ratio: f64,
     /// Pairwise perceptual distances between candidates.
     #[serde(skip)]
     dist: Vec<Vec<f64>>,
+    /// The fit's latent variables: one per (candidate, song) answered on. The song is
+    /// `None` without per-song modelling.
+    #[serde(skip)]
+    nodes: Vec<(CandidateId, Option<usize>)>,
     #[serde(skip)]
     fit: Option<Fit>,
-    /// Posterior variance of each candidate's preference.
+    /// Shared preference estimate of each candidate, and its posterior variance.
+    #[serde(skip)]
+    mean: Vec<f64>,
     #[serde(skip)]
     var: Vec<f64>,
     #[serde(skip, default = "rng::fresh")]
@@ -253,6 +311,12 @@ pub struct Session {
 }
 
 const SIGMA_F_GRID: [f64; 4] = [2.0, 4.0, 8.0, 16.0];
+/// Per-song scale relative to the shared one, chosen by evidence.
+const SONG_RATIO_GRID: [f64; 5] = [0.0, 0.35, 0.7, 1.0, 1.5];
+
+fn default_song_ratio() -> f64 {
+    0.35
+}
 /// Pruning: a filter is removed if the model predicts removing it costs less than this
 /// (latent units; 0.1 ≈ preferred 53% of the time).
 const PRUNE_TOLERANCE: f64 = 0.1;
@@ -285,8 +349,14 @@ impl Session {
             sigma_f: 4.0,
             ell: 1.25,
             quiet: 0,
+            songs: vec![],
+            current_song: None,
+            answers_on_song: 0,
+            song_ratio: default_song_ratio(),
             dist: vec![],
+            nodes: vec![],
             fit: None,
+            mean: vec![],
             var: vec![],
             rng,
         };
@@ -335,9 +405,26 @@ impl Session {
         &self.records
     }
 
-    /// Estimated preference for a candidate (latent scale, 0 = prior mean).
+    /// Estimated (shared, across songs) preference for a candidate (latent scale, 0 =
+    /// prior mean).
     pub fn rating(&self, id: CandidateId) -> f64 {
-        self.fit.as_ref().and_then(|f| f.f.get(id).copied()).unwrap_or(0.0)
+        self.mean.get(id).copied().unwrap_or(0.0)
+    }
+
+    /// Tell the session which song is playing (any stable key, e.g. the file path).
+    /// Answers are recorded against it.
+    pub fn set_song(&mut self, key: Option<&str>) {
+        let idx = key.map(|k| match self.songs.iter().position(|s| s == k) {
+            Some(i) => i,
+            None => {
+                self.songs.push(k.to_string());
+                self.songs.len() - 1
+            }
+        });
+        if idx != self.current_song {
+            self.current_song = idx;
+            self.answers_on_song = 0;
+        }
     }
 
     pub fn rating_sd(&self, id: CandidateId) -> f64 {
@@ -365,7 +452,20 @@ impl Session {
             planned: self.config.length.total(),
             finished: self.config.length.total().is_some_and(|t| self.records.len() >= t),
             converged: self.stage + 1 >= stage_count && self.stage_converged(),
+            songs: self.songs_used(),
+            answers_on_song: self.answers_on_song,
+            switch_song: self.current_song.is_some()
+                && self.config.switch_song_every > 0
+                && self.answers_on_song >= self.config.switch_song_every,
+            song_effect: if self.config.per_song && self.songs_used() > 1 { self.song_ratio } else { 0.0 },
         }
+    }
+
+    fn songs_used(&self) -> usize {
+        let mut used: Vec<usize> = self.records.iter().filter_map(|r| r.song).collect();
+        used.sort_unstable();
+        used.dedup();
+        used.len()
     }
 
     /// The best candidate, followed by up to `max_species − 1` others that sound
@@ -373,16 +473,19 @@ impl Session {
     /// the profiles worth offering to the user at the end.
     pub fn leaders(&self) -> Vec<Leader> {
         let leader = |id| Leader { id, rating: self.rating(id), sd: self.rating_sd(id) };
-        let Some(fit) = &self.fit else { return vec![leader(0)] };
-        let mut order: Vec<usize> = (0..fit.f.len()).collect();
-        order.sort_by(|&a, &b| fit.f[b].total_cmp(&fit.f[a]));
+        if self.fit.is_none() || self.mean.is_empty() {
+            return vec![leader(0)];
+        }
+        let m = &self.mean;
+        let mut order: Vec<usize> = (0..m.len()).collect();
+        order.sort_by(|&a, &b| m[b].total_cmp(&m[a]));
         let best = order[0];
         let mut out: Vec<usize> = vec![best];
         for &i in &order[1..] {
             if out.len() >= self.config.max_species {
                 break;
             }
-            let gap = fit.f[best] - fit.f[i];
+            let gap = m[best] - m[i];
             let margin = self.gap_sd(best, i).max(MIN_PROFILE_MARGIN);
             if gap > margin {
                 break; // sorted: everything after is worse still
@@ -409,15 +512,9 @@ impl Session {
     pub fn pruned(&self, id: CandidateId) -> (Genome, usize) {
         let mut genome = self.candidates[id].genome.clone();
         let Some(fit) = &self.fit else { return (genome, 0) };
-        let n = fit.f.len();
+        let n = self.nodes.len();
         let original = self.candidates[id].curve.clone();
-        let predict = |curve: &[f64]| -> f64 {
-            let k: Vec<f64> = self.candidates[..n]
-                .iter()
-                .map(|o| k_of(perceptual_distance(curve, &o.curve), self.sigma_f, self.ell))
-                .collect();
-            fit.predict(&k, self.sigma_f * self.sigma_f, n).0
-        };
+        let predict = |curve: &[f64]| -> f64 { fit.predict(&self.curve_row(curve), self.sigma_f * self.sigma_f, n).0 };
         let base = predict(&original);
         let mut removed = 0;
         loop {
@@ -450,11 +547,27 @@ impl Session {
     /// compared, directly or through others.
     fn gap_sd(&self, a: CandidateId, b: CandidateId) -> f64 {
         let Some(fit) = &self.fit else { return self.sigma_f };
-        // The fit can lag one candidate behind: the B of a trial not yet answered.
-        let n = fit.f.len();
-        let row = |i: usize| -> Vec<f64> { (0..n).map(|j| k_of(self.dist[i][j], self.sigma_f, self.ell)).collect() };
-        let cov = fit.covariance(&row(a), &row(b), k_of(self.dist[a][b], self.sigma_f, self.ell), n);
+        let n = self.nodes.len();
+        let cov = fit.covariance(&self.row(a), &self.row(b), k_of(self.dist[a][b], self.sigma_f, self.ell), n);
         (self.var[a] + self.var[b] - 2.0 * cov).max(0.0).sqrt()
+    }
+
+    /// Prior covariance between candidate `c`'s shared preference and each of the fit's
+    /// latent variables (the per-song parts are independent of the shared one).
+    fn row(&self, c: CandidateId) -> Vec<f64> {
+        self.nodes.iter().map(|&(j, _)| k_of(self.dist[c][j], self.sigma_f, self.ell)).collect()
+    }
+
+    /// As [`Session::row`], for any response curve.
+    fn curve_row(&self, curve: &[f64]) -> Vec<f64> {
+        let mut d: Vec<Option<f64>> = vec![None; self.candidates.len()];
+        self.nodes
+            .iter()
+            .map(|&(j, _)| {
+                let dj = *d[j].get_or_insert_with(|| perceptual_distance(curve, &self.candidates[j].curve));
+                k_of(dj, self.sigma_f, self.ell)
+            })
+            .collect()
     }
 
     // ----- the trial loop ------------------------------------------------------------
@@ -477,12 +590,18 @@ impl Session {
     }
 
     pub fn answer(&mut self, answer: Answer) {
+        self.answer_with(answer, None);
+    }
+
+    /// Answer the current trial, with how the listener got there (see [`Listening`]).
+    pub fn answer_with(&mut self, answer: Answer, listening: Option<Listening>) {
         let Some(trial) = self.pending.take() else {
             return;
         };
         let d = self.dist[trial.a][trial.b];
 
-        if let Some(orig) = trial.check_of {
+        // A repeat on another song says nothing about consistency: the song changed.
+        if let Some(orig) = trial.check_of.filter(|&o| self.records[o].song == self.current_song) {
             // The repeat shows the original pair swapped.
             let consistent = match (self.records[orig].answer.favours_a(), answer.favours_a()) {
                 (Some(x), Some(y)) => x != y,
@@ -490,9 +609,10 @@ impl Session {
             };
             self.consistency.1 += 1;
             self.consistency.0 += consistent as u32;
-        } else {
+        } else if trial.check_of.is_none() {
             self.trials_since_check += 1;
         }
+        self.answers_on_song += 1;
 
         match answer {
             Answer::NoDifference => {
@@ -505,7 +625,7 @@ impl Session {
         }
         self.jnd_db = self.jnd_db.clamp(0.15, 2.0);
 
-        self.records.push(Record { trial, answer, distance_db: d, stage: self.stage });
+        self.records.push(Record { trial, answer, distance_db: d, stage: self.stage, song: self.current_song, listening });
         self.refit();
     }
 
@@ -540,8 +660,20 @@ impl Session {
         id
     }
 
-    fn comparisons(&self) -> Vec<Comparison> {
-        self.records
+    /// The fit's latent variables and the answers in terms of them, for a per-song
+    /// scale `ratio` (0 = songs ignored).
+    fn comparisons(&self, ratio: f64) -> (Vec<(CandidateId, Option<usize>)>, Vec<Comparison>) {
+        let per_song = self.config.per_song && ratio > 0.0;
+        let mut nodes: Vec<(CandidateId, Option<usize>)> = vec![];
+        let mut node = |c: CandidateId, song: Option<usize>| -> usize {
+            let key = (c, if per_song { song } else { None });
+            nodes.iter().position(|&k| k == key).unwrap_or_else(|| {
+                nodes.push(key);
+                nodes.len() - 1
+            })
+        };
+        let comps = self
+            .records
             .iter()
             .map(|r| {
                 let score = match r.answer {
@@ -549,51 +681,86 @@ impl Session {
                     Answer::PreferB => 0.0,
                     Answer::NoPreference | Answer::NoDifference => 0.5,
                 };
-                (r.trial.a, r.trial.b, score)
+                (node(r.trial.a, r.song), node(r.trial.b, r.song), score)
             })
-            .collect()
+            .collect();
+        (nodes, comps)
+    }
+
+    /// Prior covariance of the latent variables: shared part, plus the per-song part
+    /// between variables of the same song.
+    fn node_kernel(&self, nodes: &[(CandidateId, Option<usize>)], sf: f64, ell: f64, ratio: f64) -> Vec<f64> {
+        let n = nodes.len();
+        let mut k = vec![0.0; n * n];
+        for (i, &(ci, si)) in nodes.iter().enumerate() {
+            for (j, &(cj, sj)) in nodes.iter().enumerate() {
+                let shared = k_of(self.dist[ci][cj], sf, ell);
+                let same_song = si.is_some() && si == sj;
+                k[i * n + j] = if same_song { shared * (1.0 + ratio * ratio) } else { shared };
+            }
+            k[i * n + i] += 1e-4 * sf * sf + 1e-6;
+        }
+        k
     }
 
     /// Refit the model. Hyperparameters are re-chosen by evidence as the data grows
     /// (at 4, 8, 16, … answers and every 40), otherwise the previous fit warm-starts.
     fn refit(&mut self) {
-        let n = self.candidates.len();
-        let comps = self.comparisons();
-        let m = comps.len();
-        let warm = self.fit.as_ref().map(|f| f.f.clone());
+        let m = self.records.len();
+        if m == 0 {
+            return;
+        }
+        // Warm start from the previous fit, matched by latent variable.
+        let warm_for = |nodes: &[(CandidateId, Option<usize>)], scale: f64| -> Option<Vec<f64>> {
+            let fit = self.fit.as_ref()?;
+            Some(
+                nodes
+                    .iter()
+                    .map(|key| self.nodes.iter().position(|k| k == key).map_or(0.0, |i| fit.f[i] * scale))
+                    .collect(),
+            )
+        };
         let reselect = m >= 4 && (self.fit.is_none() || m.is_power_of_two() || m % 40 == 0);
-        let mut fit = None;
+        let mut best: Option<(f64, f64, f64, Vec<(CandidateId, Option<usize>)>, Fit)> = None;
+        let consider = |sf: f64, ell: f64, ratio: f64, best: &mut Option<(f64, f64, f64, _, Fit)>| {
+            let (nodes, comps) = self.comparisons(ratio);
+            let k = self.node_kernel(&nodes, sf, ell, ratio);
+            let warm = warm_for(&nodes, sf / self.sigma_f);
+            if let Some(f) = Fit::new(&k, nodes.len(), &comps, warm.as_deref())
+                && best.as_ref().is_none_or(|b| f.evidence > b.4.evidence)
+            {
+                *best = Some((sf, ell, ratio, nodes, f));
+            }
+        };
         if reselect {
-            let mut best: Option<(f64, f64, Fit)> = None;
             for &sf in &SIGMA_F_GRID {
                 for &ell in &LENGTH_GRID {
-                    let k = kernel(&self.dist, n, sf, ell);
-                    let scaled: Option<Vec<f64>> =
-                        warm.as_ref().map(|w| w.iter().map(|x| x * sf / self.sigma_f).collect());
-                    if let Some(f) = Fit::new(&k, n, &comps, scaled.as_deref())
-                        && best.as_ref().is_none_or(|b| f.evidence > b.2.evidence)
-                    {
-                        best = Some((sf, ell, f));
+                    consider(sf, ell, self.song_ratio, &mut best);
+                }
+            }
+            // Then how much songs matter, if there is more than one.
+            if self.config.per_song && self.songs_used() > 1
+                && let Some((sf, ell, ..)) = best.as_ref().map(|b| (b.0, b.1))
+            {
+                for &ratio in &SONG_RATIO_GRID {
+                    if ratio != self.song_ratio {
+                        consider(sf, ell, ratio, &mut best);
                     }
                 }
             }
-            if let Some((sf, ell, f)) = best {
-                (self.sigma_f, self.ell) = (sf, ell);
-                fit = Some(f);
-            }
         }
-        if fit.is_none() {
-            let k = kernel(&self.dist, n, self.sigma_f, self.ell);
-            fit = Fit::new(&k, n, &comps, warm.as_deref());
+        if best.is_none() {
+            consider(self.sigma_f, self.ell, self.song_ratio, &mut best);
         }
-        let Some(fit) = fit else { return };
-        let kss = self.sigma_f * self.sigma_f;
-        self.var = (0..n)
-            .map(|i| {
-                let kstar: Vec<f64> = (0..n).map(|j| k_of(self.dist[i][j], self.sigma_f, self.ell)).collect();
-                fit.predict(&kstar, kss, n).1
-            })
-            .collect();
+        let Some((sf, ell, ratio, nodes, fit)) = best else { return };
+        (self.sigma_f, self.ell, self.song_ratio) = (sf, ell, ratio);
+        self.nodes = nodes;
+        let kss = sf * sf;
+        let n = self.nodes.len();
+        let (mean, var): (Vec<f64>, Vec<f64>) =
+            (0..self.candidates.len()).map(|c| fit.predict(&self.row(c), kss, n)).unzip();
+        self.mean = mean;
+        self.var = var;
         self.fit = Some(fit);
     }
 
@@ -619,7 +786,7 @@ impl Session {
         let eligible: Vec<usize> = (lo..self.records.len())
             .filter(|&i| {
                 let r = &self.records[i];
-                r.trial.check_of.is_none() && r.answer.favours_a().is_some()
+                r.trial.check_of.is_none() && r.answer.favours_a().is_some() && r.song == self.current_song
             })
             .collect();
         if eligible.is_empty() {
@@ -677,9 +844,10 @@ impl Session {
                 None => break,
             }
         }
-        if !develop_other && let Some(fit) = &self.fit {
-            let mut order: Vec<usize> = (0..fit.f.len()).collect();
-            order.sort_by(|&a, &b| fit.f[b].total_cmp(&fit.f[a]));
+        if !develop_other && self.fit.is_some() {
+            let m = &self.mean;
+            let mut order: Vec<usize> = (0..m.len()).collect();
+            order.sort_by(|&a, &b| m[b].total_cmp(&m[a]));
             for &i in order.iter().filter(|&&i| i != parent).take(3) {
                 let g = self.candidates[i].genome.clone();
                 for _ in 0..15 {
@@ -701,7 +869,7 @@ impl Session {
             }
         }
 
-        let n = self.fit.as_ref().map_or(0, |f| f.f.len());
+        let n = self.nodes.len();
         let min_distance = 1.2 * self.jnd_db;
         // When developing another profile, stay clearly away from the best one, or the
         // model's pull toward what it already knows is good merges them again.
@@ -727,10 +895,7 @@ impl Session {
             }
             let score = match &self.fit {
                 Some(fit) => {
-                    let kstar: Vec<f64> = self.candidates[..n]
-                        .iter()
-                        .map(|o| k_of(perceptual_distance(&c, &o.curve), self.sigma_f, self.ell))
-                        .collect();
+                    let kstar = self.curve_row(&c);
                     let (mu, var) = fit.predict(&kstar, self.sigma_f * self.sigma_f, n);
                     let score = mu + self.config.exploration * var.max(0.0).sqrt();
                     scored.push((score, kstar, k_of(d_parent, self.sigma_f, self.ell)));
@@ -755,9 +920,9 @@ impl Session {
     /// the acquisition score) beat the best by `stop_margin`.
     fn update_quiet(&mut self, best: CandidateId, mut scored: Vec<(f64, Vec<f64>, f64)>) {
         let Some(fit) = &self.fit else { return };
-        let n = fit.f.len();
+        let n = self.nodes.len();
         let kss = self.sigma_f * self.sigma_f;
-        let kb: Vec<f64> = (0..n).map(|j| k_of(self.dist[best][j], self.sigma_f, self.ell)).collect();
+        let kb = self.row(best);
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         let p_improve = scored
             .iter()
@@ -796,6 +961,35 @@ mod tests {
             let db = perceptual_distance(&s.candidate(t.b).curve, target);
             s.answer(if da < db { Answer::PreferA } else { Answer::PreferB });
         }
+    }
+
+    #[test]
+    fn answers_are_recorded_per_song() {
+        use crate::dsp::FilterKind;
+        let target = crate::curve::response_curve(&[Filter::new(FilterKind::LowShelf, 105.0, 3.0, 0.71)]);
+        let mut s = Session::new(Config { length: Length::Medium, ..Config::default() }, Some(3));
+        s.set_song(Some("first"));
+        answer_toward(&mut s, &target, 12);
+        assert!(s.progress().switch_song);
+        s.set_song(Some("second"));
+        assert!(!s.progress().switch_song);
+        answer_toward(&mut s, &target, 30);
+        s.set_song(Some("first"));
+        answer_toward(&mut s, &target, 10);
+        let back = Session::from_json(&s.to_json().unwrap()).unwrap();
+        assert_eq!(back.progress().songs, 2);
+        assert_eq!(back.records().iter().filter(|r| r.song == Some(1)).count(), 30);
+        // Repeats (consistency checks) are always on the song of the original answer.
+        let checks = back.records().iter().filter(|r| r.trial.check_of.is_some()).count();
+        assert!(checks > 0);
+        for r in back.records() {
+            if let Some(o) = r.trial.check_of {
+                assert_eq!(back.records()[o].song, r.song);
+            }
+        }
+        // Consistent answers on both songs still point the shared preference at the target.
+        let best = back.leaders()[0].id;
+        assert!(perceptual_distance(&back.candidate(best).curve, &target) < perceptual_distance(&Genome::flat(0).curve(), &target));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use geq_core::curve::{perceptual_distance, response_curve};
 use geq_core::dsp::{Filter, FilterKind::*};
 use geq_core::search::{Answer, Config, Length, Session};
 use geq_core::rng::{normal, Rng};
-use rand::SeedableRng;
+use rand::{RngExt, SeedableRng};
 
 struct FakeListener {
     ideals: Vec<Vec<f64>>,
@@ -23,6 +23,10 @@ struct FakeListener {
     /// Judge by mean absolute (unweighted) deviation instead of the app's perceptual
     /// distance, so the search's model of distance isn't exactly the listener's.
     l1: bool,
+    /// Per-song shifts of what sounds best (each recording's own tonal quirks), averaging
+    /// zero over the songs, so the ideals are still what's best across all of them.
+    song_shifts: Vec<Vec<f64>>,
+    song: usize,
     rng: Rng,
 }
 
@@ -34,7 +38,37 @@ impl FakeListener {
             indifference: 0.15,
             noise: 0.25,
             l1: false,
+            song_shifts: vec![],
+            song: 0,
             rng: Rng::seed_from_u64(seed ^ 0x5eed),
+        }
+    }
+
+    /// Listen on `songs` recordings whose mixes shift the preferred bass and treble shelf
+    /// levels by random amounts (standard deviations in dB).
+    fn with_songs(mut self, songs: usize, bass_sd: f64, treble_sd: f64) -> Self {
+        let mut shifts: Vec<Vec<f64>> = (0..songs)
+            .map(|_| {
+                let (b, t) = (bass_sd * normal(&mut self.rng), treble_sd * normal(&mut self.rng));
+                response_curve(&[Filter::new(LowShelf, 105.0, b, 0.71), Filter::new(HighShelf, 6000.0, t, 0.71)])
+            })
+            .collect();
+        let points = shifts[0].len();
+        for i in 0..points {
+            let mean = shifts.iter().map(|s| s[i]).sum::<f64>() / songs as f64;
+            for s in &mut shifts {
+                s[i] -= mean;
+            }
+        }
+        self.song_shifts = shifts;
+        self
+    }
+
+    /// Utility of a curve on the current song.
+    fn utility_now(&self, curve: &[f64]) -> f64 {
+        match self.song_shifts.get(self.song) {
+            Some(shift) => self.utility(&curve.iter().zip(shift).map(|(c, s)| c - s).collect::<Vec<_>>()),
+            None => self.utility(curve),
         }
     }
 
@@ -59,7 +93,7 @@ impl FakeListener {
         if heard < self.jnd {
             return Answer::NoDifference;
         }
-        let du = self.utility(a) - self.utility(b) + self.noise * normal(&mut self.rng);
+        let du = self.utility_now(a) - self.utility_now(b) + self.noise * normal(&mut self.rng);
         if du.abs() < self.indifference {
             Answer::NoPreference
         } else if du > 0.0 {
@@ -70,9 +104,15 @@ impl FakeListener {
     }
 }
 
-/// Answer `n` trials (the session advances stages by itself, per its `Length`).
+/// Answer `n` trials (the session advances stages by itself, per its `Length`). A
+/// listener with several songs switches to another one when the session suggests it.
 fn run(session: &mut Session, listener: &mut FakeListener, n: usize) {
     for _ in 0..n {
+        let songs = listener.song_shifts.len();
+        if songs > 1 && (session.records().is_empty() || session.progress().switch_song) {
+            listener.song = (listener.song + 1 + listener.rng.random_range(0..songs - 1)) % songs;
+            session.set_song(Some(&format!("song {}", listener.song)));
+        }
         let t = session.current_trial();
         let (a, b) = (
             session.candidate(t.a).curve.clone(),
@@ -424,7 +464,7 @@ fn profiles_report() {
 #[test]
 fn pruning_removes_filters_without_hurting() {
     let (mut before, mut after, mut removed, mut active) = (vec![], vec![], 0, 0);
-    for seed in 0..6u64 {
+    for seed in 0..12u64 {
         let mut listener = FakeListener::new(&[&bright()], seed);
         let mut s = Session::new(Config { length: Length::Medium, ..Config::default() }, Some(seed));
         run(&mut s, &mut listener, Length::Medium.total().unwrap());
@@ -440,4 +480,45 @@ fn pruning_removes_filters_without_hurting() {
     println!("pruning: removed {removed} of {active} active filters; distance {b:.2} -> {a:.2}");
     assert!(removed > 0, "nothing was pruned");
     assert!(a < b + 0.03, "pruning hurt: {b:.2} -> {a:.2}");
+}
+
+/// Not a pass/fail test: a listener whose taste shifts from song to song (each
+/// recording's mix moves the preferred bass and treble shelves), rotating through 5 songs
+/// when the session suggests it. Compares modelling a per-song part of the preference
+/// with ignoring songs, by how close the best gets to what's best across all songs.
+/// `GEQ_SONG_SD=bass,treble` sets the per-song spread (dB; default 1.5,2.5; 0,0 checks
+/// that the per-song part costs nothing when songs don't matter).
+#[test]
+#[ignore]
+fn benchmark_songs() {
+    let env = |k: &str| std::env::var(k).ok();
+    let seeds: u64 = env("GEQ_SEEDS").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let sd: Vec<f64> =
+        env("GEQ_SONG_SD").unwrap_or("1.5,2.5".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let length = Length::Medium;
+    let total = length.total().unwrap();
+    for (ideal_name, ideal) in [("bassy_dip", bassy_dip()), ("bright", bright())] {
+        for per_song in [false, true] {
+            let mut sums = vec![0.0; total / 40];
+            let mut effect = 0.0;
+            for seed in 0..seeds {
+                let mut listener = FakeListener::new(&[&ideal], seed).with_songs(5, sd[0], sd[1]);
+                let config = Config { length, early_stop: false, per_song, ..Config::default() };
+                let mut s = Session::new(config, Some(seed));
+                let flat = -listener.utility(&response_curve(&[]));
+                for sum in sums.iter_mut() {
+                    run(&mut s, &mut listener, 40);
+                    *sum += -listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat;
+                }
+                effect += s.progress().song_effect;
+            }
+            let line: Vec<String> = sums.iter().map(|x| format!("{:.2}", x / seeds as f64)).collect();
+            println!(
+                "{ideal_name:9} songs {:7} every 40 answers: {} | learned song effect {:.2}",
+                if per_song { "modelled" } else { "ignored" },
+                line.join(" "),
+                effect / seeds as f64
+            );
+        }
+    }
 }

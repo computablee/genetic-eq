@@ -51,7 +51,8 @@ and windowing system.
 
 1. **Pick music.** Open a folder (searched recursively) or a single file, then click a
    track. The player has play/pause, a seek bar, an A–B loop and a volume slider.
-   Looping a short passage you know well works best.
+   Looping a short passage you know well works best. Have 4–6 familiar tracks of
+   different styles ready: you'll switch between them during the session.
 2. **Choose a session length.** It also sets how detailed the EQ gets (see the stages
    below): Short (~20 min, 80 comparisons) tunes the broad tonal balance only, Medium
    (~40 min, 160) adds bands, Long (~60 min, 240, fine across several sittings) and
@@ -74,8 +75,13 @@ and windowing system.
 
    Judge for long-term listening, not for which sounds more impressive. In quick
    switching, the brighter, leaner version tends to sound "clearer" and win, even when
-   it becomes fatiguing over an evening. Use several different tracks across a session;
-   the app suggests switching after 30 answers on one.
+   it becomes fatiguing over an evening.
+
+   **Switch songs when asked** (every 12 answers). Every recording has its own tonal
+   quirks (it was mixed on different speakers and headphones), so what sounds best
+   really does change from song to song: on a harsh recording you may want less treble
+   than on a mellow one. That's expected, not inconsistency. The model learns that
+   per-song part separately, and your EQ is built from what you like across all songs.
    When your answers settle, the app moves on to the next stage early, or, in the last
    stage, says that more comparisons are unlikely to help, so a session can finish
    before its planned length.
@@ -115,8 +121,28 @@ useful as possible:
   alternative or comparing it directly with the best; later stages only keep refining
   alternatives that already exist (10%), so they don't slow down the main result. (cf. Harman's finding that listeners split into groups that prefer
   quite different targets.)
-- Every tenth or so comparison repeats an earlier one with A and B swapped, to measure
-  how consistent your answers are.
+- **Songs.** The model splits your preference into a part shared by all songs and a
+  per-song part: `g(EQ, song) = f(EQ) + h_song(EQ)`, each song's `h` independent of
+  the others (a sum of two Gaussian-process kernels, one of them only between answers
+  on the same song). How large the per-song part is gets learned from your answers;
+  when songs don't matter, it goes to zero and the model is the plain one. The best
+  EQ, the profiles and the export all use the shared part `f`. This is Toole's
+  "circle of confusion": since recordings are mixed on different monitors and
+  headphones, each needs a slightly different correction, and only what's common to
+  them belongs in a fixed headphone EQ.
+  In simulation, with a listener whose preferred bass and treble shelves move from
+  song to song (standard deviation 1.5 and 2.5 dB, 5 songs), a Medium session ends at
+  0.39 / 0.29 of flat's distance from what's best across all the songs (ideal with a
+  dip / shelves-only ideal), against 0.51 / 0.39 when songs are ignored, where the
+  search barely improves after its first 40 answers. When songs don't matter, the
+  learned per-song part is zero and results are as without it.
+- Every tenth or so comparison repeats an earlier one on the same song with A and B
+  swapped, to measure how consistent your answers are.
+- **Listening time** is recorded with each answer for later analysis: seconds of
+  actual listening (playing, not paused, scrubbing or loading), how often you switched
+  between A and B, and whether you changed songs or scrubbed while deciding. The model
+  doesn't use it (yet): first, real sessions have to show whether quick answers really
+  are more reliable than slow ones.
 - **Early stopping.** Each comparison also estimates the chance that anything worth
   trying beats the best by a meaningful margin (preferred about 57% of the time). When
   that stays below 10% for 15 comparisons in a row (and at least 20 into the stage),
@@ -125,7 +151,7 @@ useful as possible:
   ideal: Medium sessions settled after 138 of 160 answers on average).
 - **Pruning.** At the end, filters are removed one at a time while the model predicts
   that removing them costs almost nothing. Locked imported filters are never removed.
-  In simulation this drops about a fifth of the filters at no measurable cost.
+  In simulation this drops about one filter in ten at no measurable cost.
 
 The search space grows in stages, so early comparisons only decide broad questions:
 

@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, Key, RichText, Vec2};
 use egui_plot::{GridInput, GridMark, Line, Plot};
 use geq_core::curve::{grid, response_curve, Spectrum};
 use geq_core::dsp::{Chain, Filter};
-use geq_core::search::{Answer, Config, Length, Session, Trial};
+use geq_core::search::{Answer, Config, Length, Listening, Session, Trial};
 use geq_core::export::{Format, Profile};
 use geq_core::import::{self, Imported};
 use rand::RngExt;
@@ -100,12 +100,11 @@ pub struct App {
     lock_start_eq: bool,
     status: String,
     clip_warning: f64,
-    /// Tuning answers given since the current track was loaded.
-    answers_on_track: usize,
+    /// How the current comparison is being listened to (see [`Listening`]).
+    listen_stats: Listening,
+    /// Time of the previous frame, and whether audio was actively playing then.
+    last_frame: Option<(f64, bool)>,
 }
-
-/// After this many answers on one track, suggest switching to another.
-const SWITCH_TRACK_HINT_AFTER: usize = 30;
 
 /// The question every preference comparison asks. Phrased for long-term listening on
 /// purpose: in quick A/B switches, brighter and leaner usually sounds "clearer" and wins,
@@ -146,7 +145,8 @@ impl App {
             lock_start_eq: false,
             status: String::new(),
             clip_warning: 0.0,
-            answers_on_track: 0,
+            listen_stats: Listening::default(),
+            last_frame: None,
         }
     }
 
@@ -176,6 +176,9 @@ impl App {
     }
 
     fn select(&mut self, l: Listen, x_is_a: bool) {
+        if l != self.listening {
+            self.listen_stats.switches += 1;
+        }
         self.listening = l;
         let slot = match l {
             Listen::A => 0,
@@ -227,6 +230,7 @@ impl App {
             ctx.request_repaint();
         });
         self.loading = Some((name, rx));
+        self.listen_stats.fiddled = true;
     }
 
     fn poll_loading(&mut self) {
@@ -244,7 +248,7 @@ impl App {
                 self.loop_on = false;
                 self.loop_region = (0.0, secs.min(30.0));
                 self.status = format!("Playing {name}");
-                self.answers_on_track = 0;
+                self.sync_song();
                 self.refresh_slots();
             }
             Err(e) => self.status = format!("Couldn't load {name}: {e}"),
@@ -269,8 +273,33 @@ impl App {
 
     // ----- tuning --------------------------------------------------------------------
 
+    /// Tell the session which song is playing: answers are modelled per song.
+    fn sync_song(&mut self) {
+        let path = self.engine.as_ref().ok().and_then(|e| e.track()).map(|t| t.path.to_string_lossy().into_owned());
+        if let Some(s) = &mut self.session {
+            s.set_song(path.as_deref());
+        }
+    }
+
+    /// Count seconds of active listening for the current comparison: playing, and not
+    /// scrubbing or loading. Called every frame.
+    fn track_listening(&mut self, now: f64) {
+        let active = self.screen == Screen::Tuning
+            && self.seek_drag.is_none()
+            && self.loading.is_none()
+            && self.engine.as_ref().is_ok_and(|e| e.is_playing());
+        if let Some((then, was_active)) = self.last_frame
+            && was_active
+            && active
+        {
+            self.listen_stats.seconds += now - then;
+        }
+        self.last_frame = Some((now, active));
+    }
+
     fn start_session(&mut self, session: Session) {
         self.session = Some(session);
+        self.sync_song();
         self.screen = Screen::Tuning;
         self.next_trial();
         self.save_session();
@@ -294,14 +323,16 @@ impl App {
         let (a, b) = (s.filters(t.a), s.filters(t.b));
         self.trial = Some(t);
         self.reset_listening();
+        self.listen_stats = Listening::default();
         self.set_slots(&a, &b, 0);
     }
 
     fn answer(&mut self, a: Answer) {
+        self.sync_song();
+        let stats = self.listen_stats;
         if let Some(s) = &mut self.session {
-            s.answer(a);
+            s.answer_with(a, Some(stats));
         }
-        self.answers_on_track += 1;
         self.save_session();
         self.next_trial();
     }
@@ -453,6 +484,7 @@ impl eframe::App for App {
             }
         }
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+        self.track_listening(ui.input(|i| i.time));
         self.shortcuts(ui);
 
         egui::Panel::bottom("player").show(ui, |ui| self.player_ui(ui));
@@ -557,6 +589,7 @@ impl App {
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     engine.seek_seconds(p);
                     self.seek_drag = None;
+                    self.listen_stats.fiddled = true;
                 }
                 ui.label(fmt_time(total));
             });
@@ -575,6 +608,7 @@ impl App {
                 }
                 ui.label(format!("{} – {}", fmt_time(self.loop_region.0), fmt_time(self.loop_region.1)));
                 if changed {
+                    self.listen_stats.fiddled = true;
                     let on = self.loop_on && self.loop_region.1 > self.loop_region.0 + 0.5;
                     engine.set_loop(on.then_some(self.loop_region));
                     if on {
@@ -679,7 +713,12 @@ impl App {
         ui.label("Judge for long-term listening, not for which sounds more impressive. In quick \
                   switching, the brighter, leaner version tends to sound \"clearer\" and win, but \
                   can become fatiguing after an hour. Ask yourself which you'd rather keep \
-                  listening to, and use a few different tracks across the session.");
+                  listening to.");
+        ui.label("Use several songs: pick 4–6 familiar tracks of different styles and switch \
+                  when asked (about every dozen comparisons). Each recording has its own tonal \
+                  quirks, so what sounds best really does change from song to song. The session \
+                  learns that per-song part separately and builds your EQ from what you like \
+                  across all of them, so changing your mind on a new song is fine.");
         ui.add_space(12.0);
 
         let has_track = self.engine.as_ref().ok().and_then(|e| e.track()).is_some();
@@ -828,11 +867,13 @@ impl App {
         }
         ui.label(
             RichText::new(format!(
-                "Comparison {} · hearing threshold ≈ {:.2} dB · {} profile{}{}",
+                "Comparison {} · hearing threshold ≈ {:.2} dB · {} profile{} · {} song{}{}",
                 p.comparisons + 1,
                 p.jnd_db,
                 p.profiles,
                 if p.profiles == 1 { "" } else { "s" },
+                p.songs,
+                if p.songs == 1 { "" } else { "s" },
                 if p.consistency.1 > 0 {
                     format!(" · consistency {}/{}", p.consistency.0, p.consistency.1)
                 } else {
@@ -841,6 +882,7 @@ impl App {
             ))
             .weak(),
         );
+        let switch_song = p.switch_song.then_some(p.answers_on_song);
         let is_check = self.trial.is_some_and(|t| t.check_of.is_some());
         let last = p.is_last_stage;
         let finished = p.finished;
@@ -854,14 +896,14 @@ impl App {
         if let Some(a) = self.verdict_buttons(ui) {
             self.answer(a);
         }
-        if self.answers_on_track >= SWITCH_TRACK_HINT_AFTER {
-            ui.label(
-                RichText::new(format!(
-                    "{} answers on this track: consider switching to a different song, so the EQ \
-                     suits your music rather than one recording.",
-                    self.answers_on_track
-                ))
-                .weak(),
+        if let Some(n) = switch_song {
+            ui.colored_label(
+                Color32::YELLOW,
+                format!(
+                    "{n} answers on this song: time to switch to a different one from the library. \
+                     Every recording has its own tonal quirks; spreading answers over several \
+                     songs lets them average out."
+                ),
             );
         }
         if is_check {
