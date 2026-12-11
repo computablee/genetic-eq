@@ -1,4 +1,4 @@
-# Genetic EQ
+# MLEQ
 
 Find an EQ for your headphones by ear. You listen to your own music through two
 unlabelled, loudness-matched EQs, A and B, and say which you prefer. Each answer refines
@@ -20,7 +20,7 @@ Build the app:
 cargo app
 ```
 
-On macOS this produces `target/release/Genetic EQ.app` (with an icon and an ad-hoc
+On macOS this produces `target/release/MLEQ.app` (with an icon and an ad-hoc
 code signature), which you can double-click, drag to the Dock, or install into
 `~/Applications`:
 
@@ -59,8 +59,8 @@ and windowing system.
    going, which moves on to the more detailed stages. The session is saved after every
    answer and can be resumed (not across app versions that change the search).
 3. **Optionally, start from an EQ you already have.** Import an Equalizer APO / AutoEQ /
-   Peace parametric `.txt` (`PK`, `LSC`/`HSC`, `LS`/`HS`, `BW Oct` widths) or a Genetic
-   EQ `.json`. Its filters stay fixed in stage 1 while broad balance is tuned on top (so
+   Peace parametric `.txt` (`PK`, `LSC`/`HSC`, `LS`/`HS`, `BW Oct` widths) or an MLEQ
+   `.json`. Its filters stay fixed in stage 1 while broad balance is tuned on top (so
    a Short session always keeps them as they are), become adjustable ±3 dB (down to 0)
    in stage 2, and can shift up to a third of an
    octave and change Q in stage 3. Tick **Keep imported filters exactly as they are** to
@@ -76,13 +76,17 @@ and windowing system.
    switching, the brighter, leaner version tends to sound "clearer" and win, even when
    it becomes fatiguing over an evening. Use several different tracks across a session;
    the app suggests switching after 30 answers on one.
-5. **Verify** the winner against no EQ: 5 blind preference trials, then a 10-trial ABX
+   When your answers settle, the app moves on to the next stage early, or, in the last
+   stage, says that more comparisons are unlikely to help, so a session can finish
+   before its planned length.
+5. **Verify** the winner against no EQ (filters that make no worthwhile difference are
+   removed first, so what you verify is what you export): 5 blind preference trials, then a 10-trial ABX
    test with the probability of having scored that well by guessing.
 6. **Export** to:
    - Equalizer APO / Peace / AutoEQ `ParametricEQ.txt` (`LSC`/`PK`/`HSC` filters + preamp)
    - `GraphicEQ:` (Equalizer APO, Wavelet)
    - CamillaDSP (v3) YAML
-   - Genetic EQ JSON
+   - MLEQ JSON
 
 `P` toggles playback anywhere.
 
@@ -95,8 +99,10 @@ useful as possible:
 - **The model works on how EQs sound, not on their settings.** It treats two EQs as
   similar when their response curves are close (weighted RMS difference, overall level
   ignored), so it can predict how much you'd like an EQ you haven't heard, and how sure
-  it is. Answers are probit (Thurstone) comparisons; the posterior is a Laplace
-  approximation (Chu & Ghahramani 2005), with hyperparameters chosen by evidence.
+  it is. Answers are probit (Thurstone) comparisons, ties counting half a win each
+  way. (Graded "slightly / clearly" answers were tried and didn't help: the extra
+  resolution brought about as much noise as information.) The posterior is a Laplace approximation (Chu & Ghahramani
+  2005), with hyperparameters chosen by evidence.
 - **A is the best EQ so far; B is the most promising untried one:** the highest
   predicted preference plus 2× its uncertainty, among variations of A and of other good
   candidates and some broader samples. B always differs from A by more than your
@@ -111,6 +117,15 @@ useful as possible:
   quite different targets.)
 - Every tenth or so comparison repeats an earlier one with A and B swapped, to measure
   how consistent your answers are.
+- **Early stopping.** Each comparison also estimates the chance that anything worth
+  trying beats the best by a meaningful margin (preferred about 57% of the time). When
+  that stays below 10% for 15 comparisons in a row (and at least 20 into the stage),
+  the stage is done. It's deliberately cautious: in simulation it never cost quality,
+  and ends sessions early mainly when what you like is simple (e.g. a shelves-only
+  ideal: Medium sessions settled after 138 of 160 answers on average).
+- **Pruning.** At the end, filters are removed one at a time while the model predicts
+  that removing them costs almost nothing. Locked imported filters are never removed.
+  In simulation this drops about a fifth of the filters at no measurable cost.
 
 The search space grows in stages, so early comparisons only decide broad questions:
 
@@ -125,7 +140,7 @@ same and the model carries over unchanged. Later stages keep re-adjusting earlie
 filters too, so e.g. the bass level found first stays open to revision. Parameter
 limits reflect rather than clamp, so values don't pile up at the edges.
 
-The project started as a genetic algorithm (hence the name). Against the simulated
+The project started as a genetic algorithm ("Genetic EQ"). Against the simulated
 listener below, the model-based search reaches the GA's final quality in a third or
 less of the comparisons, and ends well ahead of it; the GA is in the git history.
 
@@ -178,8 +193,9 @@ the "typical" listener is fairly noisy; 16 sessions each, ±0.03 between runs is
 
 Short sessions can't fix the 4.5 kHz dip in the first ideal (only stage 2 has the
 filter for it), which is why a sharp listener gains a lot from Medium. When the
-simulated listener judges by a different distance than the model uses, the results are
-similar or better (e.g. Medium 0.19 / 0.10).
+simulated listener judges by a different distance than the model uses, results are
+similar: Short 0.26 / 0.20, Medium 0.21 / 0.13, Long 0.18 / 0.12 (ideal with a dip,
+8 sessions each).
 
 Starting from an imported EQ (simulated sharp-ish listener whose ideal includes a narrow
 7 kHz dip that the imported EQ already fixes, Short session): from flat 0.43, the

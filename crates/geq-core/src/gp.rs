@@ -14,6 +14,10 @@
 
 const NOISE_SCALE: f64 = std::f64::consts::SQRT_2;
 
+/// One answer: candidates `a` and `b`, and the score for `a` (1 = preferred, 0.5 = tie,
+/// 0 = `b` preferred).
+pub type Comparison = (usize, usize, f64);
+
 pub(crate) fn k_of(d: f64, sf: f64, ell: f64) -> f64 {
     sf * sf * (-d * d / (2.0 * ell * ell)).exp()
 }
@@ -43,7 +47,7 @@ pub(crate) struct Fit {
 }
 
 impl Fit {
-    pub fn new(k: &[f64], n: usize, comps: &[(usize, usize, f64)], warm: Option<&[f64]>) -> Option<Fit> {
+    pub fn new(k: &[f64], n: usize, comps: &[Comparison], warm: Option<&[f64]>) -> Option<Fit> {
         let l = cholesky(k, n)?;
         let mut f = vec![0.0; n];
         if let Some(w) = warm {
@@ -103,6 +107,18 @@ impl Fit {
         kxy - dot(&vx, &vy) + dot(&ux, &uy)
     }
 
+    /// Posterior means, variances and covariance at two points `x` and `y` (kernel rows
+    /// against the data, prior variances, and their prior covariance).
+    pub fn predict_pair(&self, kx: &[f64], kxx: f64, ky: &[f64], kyy: f64, kxy: f64, n: usize) -> PairPrediction {
+        let (vx, vy) = (solve_lower(&self.l, n, kx), solve_lower(&self.l, n, ky));
+        let (ux, uy) = (solve_lower(&self.r, n, &vx), solve_lower(&self.r, n, &vy));
+        PairPrediction {
+            mean: (dot(kx, &self.alpha), dot(ky, &self.alpha)),
+            var: (kxx - dot(&vx, &vx) + dot(&ux, &ux), kyy - dot(&vy, &vy) + dot(&uy, &uy)),
+            cov: kxy - dot(&vx, &vy) + dot(&ux, &uy),
+        }
+    }
+
     /// Posterior mean and variance at a new point with kernel row `kstar`.
     pub fn predict(&self, kstar: &[f64], kss: f64, n: usize) -> (f64, f64) {
         let mu = dot(kstar, &self.alpha);
@@ -112,13 +128,31 @@ impl Fit {
     }
 }
 
+pub struct PairPrediction {
+    pub mean: (f64, f64),
+    pub var: (f64, f64),
+    pub cov: f64,
+}
+
+impl PairPrediction {
+    /// Mean and standard deviation of `f_x − f_y`.
+    pub fn difference(&self) -> (f64, f64) {
+        (self.mean.0 - self.mean.1, (self.var.0 + self.var.1 - 2.0 * self.cov).max(1e-12).sqrt())
+    }
+}
+
+/// Standard normal CDF.
+pub fn phi(z: f64) -> f64 {
+    0.5 * erfc(-z / std::f64::consts::SQRT_2)
+}
+
 /// Φ(z) and φ(z)/Φ(z), stable for large negative z.
 fn log_phi_and_ratio(z: f64) -> (f64, f64) {
-    if z < -6.0 {
-        // Mills-ratio asymptotics.
-        let z2 = z * z;
-        let ratio = -z / (1.0 - 1.0 / z2 + 3.0 / (z2 * z2));
-        let log_pdf = -0.5 * z2 - 0.5 * (2.0 * std::f64::consts::PI).ln();
+    if z < -8.0 {
+        // Mills-ratio asymptotics (relative error < 1e-6 here).
+        let w = 1.0 / (z * z);
+        let ratio = -z / (1.0 - w * (1.0 - w * (3.0 - w * (15.0 - w * 105.0))));
+        let log_pdf = -0.5 * z * z - 0.5 * (2.0 * std::f64::consts::PI).ln();
         return (log_pdf - ratio.ln(), ratio);
     }
     let cdf = 0.5 * erfc(-z / std::f64::consts::SQRT_2);
@@ -140,7 +174,7 @@ fn erfc(x: f64) -> f64 {
     if x >= 0.0 { r } else { 2.0 - r }
 }
 
-fn log_lik(f: &[f64], comps: &[(usize, usize, f64)]) -> f64 {
+fn log_lik(f: &[f64], comps: &[Comparison]) -> f64 {
     comps
         .iter()
         .map(|&(i, j, y)| {
@@ -152,7 +186,7 @@ fn log_lik(f: &[f64], comps: &[(usize, usize, f64)]) -> f64 {
 
 /// Gradient of the log likelihood, and W = −Hessian as a list of (i, j, w) terms, each
 /// meaning w · (e_i − e_j)(e_i − e_j)ᵀ.
-fn grad_hess(f: &[f64], comps: &[(usize, usize, f64)]) -> (Vec<f64>, Vec<(usize, usize, f64)>) {
+fn grad_hess(f: &[f64], comps: &[Comparison]) -> (Vec<f64>, Vec<(usize, usize, f64)>) {
     let mut g = vec![0.0; f.len()];
     let mut w = Vec::with_capacity(comps.len());
     for &(i, j, y) in comps {
@@ -290,7 +324,7 @@ mod tests {
         assert!((log_phi_and_ratio(1.0).0.exp() - 0.841344746).abs() < 1e-6);
         assert!((log_phi_and_ratio(-8.0).0 - (6.22096e-16f64).ln()).abs() < 1e-3);
         // continuity across the asymptotic switch
-        let (a, b) = (log_phi_and_ratio(-5.99999), log_phi_and_ratio(-6.00001));
+        let (a, b) = (log_phi_and_ratio(-7.99999), log_phi_and_ratio(-8.00001));
         assert!((a.0 - b.0).abs() < 1e-2 && (a.1 - b.1).abs() < 1e-2);
     }
 
@@ -300,15 +334,17 @@ mod tests {
         let n = 4;
         let dist: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| if i == j { 0.0 } else { 10.0 }).collect()).collect();
         let k = kernel(&dist, n, 4.0, 1.0);
-        let comps = [(1, 0, 1.0), (2, 1, 1.0), (3, 2, 1.0), (0, 1, 0.0), (1, 2, 0.0), (2, 3, 0.0)];
+        let win = |a, b| (a, b, 1.0);
+        let comps = [win(1, 0), win(2, 1), win(3, 2), win(1, 0), win(2, 1), win(3, 2)];
         let fit = Fit::new(&k, n, &comps, None).unwrap();
         assert!(fit.f[0] < fit.f[1] && fit.f[1] < fit.f[2] && fit.f[2] < fit.f[3], "{:?}", fit.f);
         // A tie pulls two latents together.
-        let tie = Fit::new(&k, n, &[(0, 1, 0.5), (0, 1, 0.5), (2, 3, 1.0)], None).unwrap();
+        let tie = Fit::new(&k, n, &[(0, 1, 0.5), (0, 1, 0.5), win(2, 3)], None).unwrap();
         assert!((tie.f[0] - tie.f[1]).abs() < 1e-6);
         // Uncertainty is lower at a heard candidate than far away.
         let near: Vec<f64> = (0..n).map(|i| k_of(dist[3][i], 4.0, 1.0)).collect();
         let far = vec![0.0; n];
         assert!(fit.predict(&near, 16.0, n).1 < fit.predict(&far, 16.0, n).1);
     }
+
 }

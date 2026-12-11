@@ -47,7 +47,7 @@ impl Format {
             Format::ApoParametric => "Equalizer APO / Peace / AutoEQ parametric",
             Format::GraphicEq => "GraphicEQ (Equalizer APO, Wavelet)",
             Format::CamillaDsp => "CamillaDSP YAML",
-            Format::Json => "Genetic EQ JSON",
+            Format::Json => "MLEQ JSON",
         }
     }
 

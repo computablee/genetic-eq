@@ -17,7 +17,7 @@ pub fn parse(text: &str) -> Result<Imported, String> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') {
         let p: Profile =
-            serde_json::from_str(trimmed).map_err(|e| format!("Not a valid Genetic EQ JSON profile: {e}"))?;
+            serde_json::from_str(trimmed).map_err(|e| format!("Not a valid MLEQ JSON profile: {e}"))?;
         return Ok(Imported { filters: p.filters, preamp_db: Some(p.preamp_db), warnings: vec![] });
     }
     parse_apo(text)

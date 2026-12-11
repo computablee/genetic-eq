@@ -33,7 +33,17 @@ struct Finalist {
     label: String,
     filters: Vec<Filter>,
     rating: f64,
+    /// Filters dropped because they made no difference worth keeping.
+    removed: usize,
 }
+
+/// The answer buttons and their keys, in on-screen order.
+const ANSWERS: [(Answer, Key, &str); 4] = [
+    (Answer::PreferA, Key::Num1, "1  Prefer A"),
+    (Answer::PreferB, Key::Num2, "2  Prefer B"),
+    (Answer::NoPreference, Key::Num3, "3  Different, no preference"),
+    (Answer::NoDifference, Key::Num4, "4  Can't hear a difference"),
+];
 
 #[derive(Default, Clone, Copy)]
 struct PrefTally {
@@ -103,7 +113,7 @@ const SWITCH_TRACK_HINT_AFTER: usize = 30;
 const QUESTION: &str = "Which would you rather keep listening to for an hour?";
 
 fn session_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("genetic-eq").join("session.json"))
+    dirs::data_dir().map(|d| d.join("mleq").join("session.json"))
 }
 
 impl App {
@@ -268,7 +278,19 @@ impl App {
 
     fn next_trial(&mut self) {
         let Some(s) = &mut self.session else { return };
+        let before = s.progress();
         let t = s.current_trial();
+        let after = s.progress();
+        if after.stage > before.stage {
+            self.status = if before.stage_comparisons < s.config.length.stage_budget()[before.stage] {
+                format!(
+                    "{} settled after {} comparisons: moving on to {}.",
+                    before.stage_name, before.stage_comparisons, after.stage_name
+                )
+            } else {
+                format!("Moving on to {}.", after.stage_name)
+            };
+        }
         let (a, b) = (s.filters(t.a), s.filters(t.b));
         self.trial = Some(t);
         self.reset_listening();
@@ -290,10 +312,11 @@ impl App {
             .leaders()
             .iter()
             .enumerate()
-            .map(|(i, l)| Finalist {
-                label: format!("Profile {}", i + 1),
-                filters: s.candidate(l.id).genome.active_filters(),
-                rating: l.rating,
+            .map(|(i, l)| {
+                // Drop filters the model says make no worthwhile difference, so the
+                // verified and exported EQ is as simple as it can be.
+                let (genome, removed) = s.pruned(l.id);
+                Finalist { label: format!("Profile {}", i + 1), filters: genome.active_filters(), rating: l.rating, removed }
             })
             .collect();
         self.chosen = 0;
@@ -318,11 +341,11 @@ impl App {
         let mut rng = rand::rng();
         self.verify = match std::mem::replace(&mut self.verify, VerifyPhase::Choose) {
             VerifyPhase::Preference { n, eq_is_a, mut tally } => {
-                match (a, eq_is_a) {
-                    (Answer::PreferA, true) | (Answer::PreferB, false) => tally.eq += 1,
-                    (Answer::PreferA, false) | (Answer::PreferB, true) => tally.flat += 1,
-                    (Answer::NoPreference, _) => tally.no_pref += 1,
-                    (Answer::NoDifference, _) => tally.no_diff += 1,
+                match (a.favours_a(), a) {
+                    (Some(chose_a), _) if chose_a == eq_is_a => tally.eq += 1,
+                    (Some(_), _) => tally.flat += 1,
+                    (None, Answer::NoDifference) => tally.no_diff += 1,
+                    (None, _) => tally.no_pref += 1,
                 }
                 if n + 1 < PREF_TRIALS {
                     VerifyPhase::Preference { n: n + 1, eq_is_a: rng.random_bool(0.5), tally }
@@ -483,12 +506,7 @@ impl App {
             self.select(next, x_is_a);
         }
         if abx.is_none() && self.heard == [true, true] {
-            for (k, a) in [
-                (Key::Num1, Answer::PreferA),
-                (Key::Num2, Answer::PreferB),
-                (Key::Num3, Answer::NoPreference),
-                (Key::Num4, Answer::NoDifference),
-            ] {
+            for (a, k, _) in ANSWERS {
                 if pressed(k) {
                     match self.screen {
                         Screen::Tuning => self.answer(a),
@@ -634,7 +652,7 @@ impl App {
     }
 
     fn setup_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Genetic EQ");
+        ui.heading("MLEQ");
         ui.label(
             "Find an EQ for your headphones by ear. You'll hear two versions of your music, \
              A and B, and say which you prefer. Each answer refines a model of your taste, which \
@@ -727,7 +745,7 @@ impl App {
             ui.add_enabled_ui(self.start_eq.is_some(), |ui| {
                 ui.radio_value(&mut self.use_start_eq, true, label);
             });
-            if ui.button("Import EQ file…").on_hover_text("Equalizer APO / AutoEQ / Peace parametric .txt, or a Genetic EQ .json").clicked() {
+            if ui.button("Import EQ file…").on_hover_text("Equalizer APO / AutoEQ / Peace parametric .txt, or an MLEQ .json").clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("EQ", &["txt", "json"]).pick_file() {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| import::parse(&t)) {
@@ -787,12 +805,7 @@ impl App {
         }
         let mut out = None;
         ui.horizontal_wrapped(|ui| {
-            for (a, text) in [
-                (Answer::PreferA, "1  Prefer A"),
-                (Answer::PreferB, "2  Prefer B"),
-                (Answer::NoPreference, "3  Different, no preference"),
-                (Answer::NoDifference, "4  Can't hear a difference"),
-            ] {
+            for (a, _, text) in ANSWERS {
                 let b = egui::Button::new(RichText::new(text).size(16.0)).min_size(Vec2::new(0.0, 36.0));
                 if ui.add_enabled(ready, b).clicked() {
                     out = Some(a);
@@ -831,6 +844,7 @@ impl App {
         let is_check = self.trial.is_some_and(|t| t.check_of.is_some());
         let last = p.is_last_stage;
         let finished = p.finished;
+        let converged = p.converged;
         ui.add_space(12.0);
 
         ui.label(RichText::new(QUESTION).size(18.0).strong());
@@ -872,6 +886,12 @@ impl App {
                 }
                 self.save_session();
             }
+        } else if converged {
+            ui.colored_label(
+                Color32::LIGHT_GREEN,
+                "Your answers have settled: more comparisons are unlikely to improve this much. \
+                 A good time to verify. You can keep going if you like.",
+            );
         }
         ui.horizontal(|ui| {
             if !last && ui.button("Next stage ▸").clicked() {
@@ -926,7 +946,12 @@ impl App {
                     );
                     for i in 0..self.finalists.len() {
                         let f = &self.finalists[i];
-                        let label = format!("{} (rating {:+.2})", f.label, f.rating);
+                        let removed = match f.removed {
+                            0 => String::new(),
+                            1 => ", 1 unneeded filter removed".into(),
+                            n => format!(", {n} unneeded filters removed"),
+                        };
+                        let label = format!("{} (rating {:+.2}{removed})", f.label, f.rating);
                         ui.radio_value(&mut self.chosen, i, label);
                     }
                 }
