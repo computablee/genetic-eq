@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, Key, RichText, Vec2};
 use egui_plot::{GridInput, GridMark, Line, Plot};
 use geq_core::curve::{grid, response_curve, Spectrum};
 use geq_core::dsp::{Chain, Filter};
-use geq_core::evolution::{Answer, Config, Length, Session, Trial};
+use geq_core::search::{Answer, Config, Length, Session, Trial};
 use geq_core::export::{Format, Profile};
 use geq_core::import::{self, Imported};
 use rand::RngExt;
@@ -637,15 +637,17 @@ impl App {
         ui.heading("Genetic EQ");
         ui.label(
             "Find an EQ for your headphones by ear. You'll hear two versions of your music, \
-             A and B, and say which you prefer. Each answer steers an evolving population of EQs. \
+             A and B, and say which you prefer. Each answer refines a model of your taste, which \
+             picks the next comparison to be as informative as possible. \
              Versions are loudness-matched and unlabelled, so only the tonal balance differs.",
         );
         ui.add_space(8.0);
         ui.label(RichText::new("How it works").strong());
-        ui.label("1. Tonal balance: bass, presence and treble only.");
-        ui.label("2. Regions: adds warmth, midrange, harshness and sibilance bands.");
+        ui.label("1. Tonal balance: bass and treble shelves (level and slope) and presence.");
+        ui.label("2. Bands: adds warmth, midrange, harshness and sibilance bands.");
         ui.label("3. Refinement: frees frequencies and widths; can add narrow peaks.");
-        ui.label("Then verify the result blind against no EQ, and export it.");
+        ui.label("A Short session spends all its answers on stage 1, Medium on stages 1–2, Long on \
+                  all three. Then verify the result blind against no EQ, and export it.");
         ui.add_space(8.0);
         ui.label(RichText::new("Answers").strong());
         ui.label("• Prefer A / Prefer B: the one you'd rather keep listening to for an hour.");
@@ -693,7 +695,12 @@ impl App {
                         .and_then(|j| Session::from_json(&j).map_err(|e| e.to_string()))
                     {
                         Ok(s) => self.start_session(s),
-                        Err(e) => self.status = format!("Couldn't resume: {e}"),
+                        Err(e) => {
+                            self.status = format!(
+                                "Couldn't resume the saved session (sessions from older versions of \
+                                 the app can't be resumed): {e}"
+                            )
+                        }
                     }
                 }
             }
@@ -798,7 +805,7 @@ impl App {
     fn tuning_ui(&mut self, ui: &mut egui::Ui) {
         let Some(s) = &self.session else { return };
         let p = s.progress();
-        ui.heading(format!("Stage {} of 3: {}", p.stage + 1, p.stage_name));
+        ui.heading(format!("Stage {} of {}: {}", p.stage + 1, p.stage_count, p.stage_name));
         ui.label(p.stage_description);
         if let Some(total) = p.planned {
             ui.add(
@@ -808,13 +815,11 @@ impl App {
         }
         ui.label(
             RichText::new(format!(
-                "Comparison {} · generation {} · step size {:.2} · hearing threshold ≈ {:.2} dB · {} lineage{}{}",
+                "Comparison {} · hearing threshold ≈ {:.2} dB · {} profile{}{}",
                 p.comparisons + 1,
-                p.generation,
-                p.step_scale,
                 p.jnd_db,
-                p.species,
-                if p.species == 1 { "" } else { "s" },
+                p.profiles,
+                if p.profiles == 1 { "" } else { "s" },
                 if p.consistency.1 > 0 {
                     format!(" · consistency {}/{}", p.consistency.0, p.consistency.1)
                 } else {
@@ -824,7 +829,6 @@ impl App {
             .weak(),
         );
         let is_check = self.trial.is_some_and(|t| t.check_of.is_some());
-        let converged = p.converged;
         let last = p.is_last_stage;
         let finished = p.finished;
         ui.add_space(12.0);
@@ -854,8 +858,13 @@ impl App {
         if finished {
             ui.colored_label(
                 Color32::LIGHT_GREEN,
-                "You've reached the planned number of comparisons: time to verify. \
-                 Or keep going: more answers keep refining it.",
+                if last && p.stage_count == 3 {
+                    "You've reached the planned number of comparisons: time to verify. \
+                     Or keep going: more answers keep refining it."
+                } else {
+                    "You've reached the planned number of comparisons: time to verify. \
+                     Or keep going, which also moves on to more detailed stages."
+                },
             );
             if ui.button("Keep going (endless)").clicked() {
                 if let Some(s) = &mut self.session {
@@ -863,15 +872,6 @@ impl App {
                 }
                 self.save_session();
             }
-        } else if converged {
-            ui.colored_label(
-                Color32::LIGHT_GREEN,
-                if last {
-                    "This stage has converged: a good time to finish and verify."
-                } else {
-                    "This stage has converged: a good time to move on."
-                },
-            );
         }
         ui.horizontal(|ui| {
             if !last && ui.button("Next stage ▸").clicked() {

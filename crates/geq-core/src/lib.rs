@@ -1,11 +1,12 @@
-//! Core of Genetic EQ: DSP, the staged evolutionary search driven by blind A/B
-//! preferences, and exporters for common parametric EQ formats.
+//! Core of Genetic EQ: DSP, the staged search driven by blind A/B preferences (a
+//! Gaussian-process preference model choosing each next comparison), and exporters for
+//! common parametric EQ formats.
 
-pub mod bt;
 pub mod curve;
 pub mod dsp;
-pub mod evolution;
 pub mod export;
 pub mod genome;
+pub mod gp;
 pub mod import;
 pub mod rng;
+pub mod search;

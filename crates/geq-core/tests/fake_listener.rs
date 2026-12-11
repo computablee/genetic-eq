@@ -1,4 +1,4 @@
-//! End-to-end tests of the evolutionary search against a simulated ("fake") listener.
+//! End-to-end tests of the search against a simulated ("fake") listener.
 //!
 //! The fake listener has one or more hidden ideal EQ curves. It prefers whichever
 //! candidate is closer to its nearest ideal, says "no difference" when two candidates
@@ -8,7 +8,7 @@
 
 use geq_core::curve::{perceptual_distance, response_curve};
 use geq_core::dsp::{Filter, FilterKind::*};
-use geq_core::evolution::{Answer, Config, Length, Session};
+use geq_core::search::{Answer, Config, Length, Session};
 use geq_core::rng::{normal, Rng};
 use rand::SeedableRng;
 
@@ -20,6 +20,9 @@ struct FakeListener {
     indifference: f64,
     /// Standard deviation of judgement noise (dB of utility).
     noise: f64,
+    /// Judge by mean absolute (unweighted) deviation instead of the app's perceptual
+    /// distance, so the search's model of distance isn't exactly the listener's.
+    l1: bool,
     rng: Rng,
 }
 
@@ -30,11 +33,15 @@ impl FakeListener {
             jnd: 0.4,
             indifference: 0.15,
             noise: 0.25,
+            l1: false,
             rng: Rng::seed_from_u64(seed ^ 0x5eed),
         }
     }
 
     fn distances(&self, curve: &[f64]) -> Vec<f64> {
+        if self.l1 {
+            return self.ideals.iter().map(|i| l1_distance(curve, i)).collect();
+        }
         self.ideals.iter().map(|i| perceptual_distance(curve, i)).collect()
     }
 
@@ -74,6 +81,12 @@ fn run(session: &mut Session, listener: &mut FakeListener, n: usize) {
         let ans = listener.answer(&a, &b);
         session.answer(ans);
     }
+}
+
+fn l1_distance(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len() as f64;
+    let mean = a.iter().zip(b).map(|(x, y)| x - y).sum::<f64>() / n;
+    a.iter().zip(b).map(|(x, y)| (x - y - mean).abs()).sum::<f64>() / n * 1.25
 }
 
 fn bassy_dip() -> Vec<Filter> {
@@ -152,8 +165,9 @@ fn keeps_equally_liked_but_different_eqs_alive() {
         }
     }
     println!("both ideals covered: species={} / single={} (of {trials})", covered[0], covered[1]);
-    // Measured: 3/12 with species vs 0/12 without (Short). Diversity is real but
-    // fragile; Medium/Long sessions measured 1-2/12 as one lineage tends to win out.
+    // Measured: 3/12 with profiles vs 0/12 without (Short). Diversity is real but
+    // fragile: the two ideals sit in separate basins with a worse valley between them,
+    // and the second has to be found by broad samples before it can be developed.
     assert!(covered[0] >= 2, "species search covered both ideals only {} times", covered[0]);
     assert!(covered[0] > covered[1]);
 }
@@ -273,38 +287,107 @@ fn a_wrong_imported_filter_gets_corrected() {
 }
 
 /// Not a pass/fail test: prints how close the champion gets for each session length,
-/// averaged over seeds, for a typical and a sharp-eared listener. Run when tuning:
+/// averaged over seeds, for a typical and a sharp-eared listener, and for an ideal with
+/// a narrow-ish dip (`bassy_dip`) and one that is broad balance only (`bright`). Set
+/// `GEQ_L1=1` for a listener who judges by a different distance than the model uses.
+/// Run when tuning:
 /// `cargo test -p geq-core --release --test fake_listener -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn benchmark_lengths() {
     let seeds = 16u64;
-    for sharp in [false, true] {
-        for length in Length::ALL {
-            let total = length.total().unwrap_or(400);
-            let checkpoints: Vec<usize> = (1..=total / 40).map(|i| i * 40).collect();
-            let mut sums = vec![0.0; checkpoints.len()];
-            for seed in 0..seeds {
-                let mut listener = FakeListener::new(&[&bassy_dip()], seed);
-                if sharp {
-                    (listener.jnd, listener.noise, listener.indifference) = (0.15, 0.08, 0.04);
+    let l1 = std::env::var("GEQ_L1").is_ok_and(|v| v == "1");
+    let profile_share: f64 =
+        std::env::var("GEQ_PROFILE_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(Config::default().profile_share);
+    for (ideal_name, ideal) in [("bassy_dip", bassy_dip()), ("bright", bright())] {
+        for sharp in [false, true] {
+            for length in Length::ALL {
+                let total = length.total().unwrap_or(400);
+                let checkpoints = total / 40;
+                let mut sums = vec![0.0; checkpoints];
+                for seed in 0..seeds {
+                    let mut listener = FakeListener::new(&[&ideal], seed);
+                    listener.l1 = l1;
+                    if sharp {
+                        (listener.jnd, listener.noise, listener.indifference) = (0.15, 0.08, 0.04);
+                    }
+                    let config =
+                        Config { length, initial_jnd_db: listener.jnd.min(0.35), profile_share, ..Config::default() };
+                    let mut s = Session::new(config, Some(seed));
+                    let flat = -listener.utility(&response_curve(&[]));
+                    for sum in sums.iter_mut() {
+                        run(&mut s, &mut listener, 40);
+                        *sum += -listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat;
+                    }
                 }
-                let config = Config { length, initial_jnd_db: listener.jnd.min(0.35), ..Config::default() };
-                let mut s = Session::new(config, Some(seed));
-                let flat = -listener.utility(&response_curve(&[]));
-                for sum in sums.iter_mut() {
-                    run(&mut s, &mut listener, 40);
-                    *sum += -listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat;
-                }
+                let line: Vec<String> = sums.iter().map(|x| format!("{:.2}", x / seeds as f64)).collect();
+                println!(
+                    "{ideal_name:9} {} {:8} every 40 answers: {}",
+                    if sharp { "sharp  " } else { "typical" },
+                    format!("{length:?}"),
+                    line.join(" ")
+                );
             }
-            let line: Vec<String> = sums.iter().map(|x| format!("{:.2}", x / seeds as f64)).collect();
-            println!(
-                "{} listener, {:?}: champion/flat distance every 40 answers: {}",
-                if sharp { "sharp  " } else { "typical" },
-                length,
-                line.join(" ")
-            );
         }
     }
 }
 
+
+/// Not a pass/fail test: how often the profiles offered at the end match the listener.
+/// With two equally liked, very different ideals: how often a profile ends near each.
+/// With one ideal: how often extra profiles appear, and how much worse they really are.
+/// `GEQ_LATER=x` overrides `profile_share_later`.
+#[test]
+#[ignore]
+fn profiles_report() {
+    let later: Option<f64> = std::env::var("GEQ_LATER").ok().and_then(|v| v.parse().ok());
+    let config = |length| {
+        let mut c = Config { length, ..Config::default() };
+        if let Some(l) = later {
+            c.profile_share_later = l;
+        }
+        c
+    };
+    for length in [Length::Short, Length::Medium, Length::Long] {
+        let total = length.total().unwrap();
+        let seeds = 24u64;
+        let (mut both, mut counts) = (0, [0usize; 4]);
+        for seed in 0..seeds {
+            let mut listener = FakeListener::new(&[&warm(), &bright()], seed);
+            let mut s = Session::new(config(length), Some(100 + seed));
+            run(&mut s, &mut listener, total);
+            let flat = listener.distances(&response_curve(&[]));
+            let mut near = [false; 2];
+            for l in s.leaders() {
+                let c = &s.candidate(l.id).curve;
+                let i = listener.nearest(c);
+                near[i] |= listener.distances(c)[i] < 0.6 * flat[i];
+            }
+            both += (near[0] && near[1]) as usize;
+            counts[s.leaders().len()] += 1;
+        }
+        println!("{length:?}: two ideals: both offered in {both}/{seeds}; profiles offered 1/2/3: {:?}", &counts[1..]);
+
+        for (name, ideal) in [("bassy_dip", bassy_dip()), ("bright", bright())] {
+            let (mut extra, mut gaps) = (0, vec![]);
+            for seed in 0..16u64 {
+                let mut listener = FakeListener::new(&[&ideal], seed);
+                let mut s = Session::new(config(length), Some(seed));
+                run(&mut s, &mut listener, total);
+                let flat = -listener.utility(&response_curve(&[]));
+                let leaders = s.leaders();
+                let champ = -listener.utility(&s.candidate(leaders[0].id).curve) / flat;
+                if leaders.len() > 1 {
+                    extra += 1;
+                    for l in &leaders[1..] {
+                        gaps.push(-listener.utility(&s.candidate(l.id).curve) / flat - champ);
+                    }
+                }
+            }
+            let mean_gap = if gaps.is_empty() { 0.0 } else { gaps.iter().sum::<f64>() / gaps.len() as f64 };
+            println!(
+                "{length:?}: one ideal ({name}): extra profiles in {extra}/16 sessions; they're on average {mean_gap:.2} (of flat's distance) further from the ideal than the best"
+            );
+        }
+    }
+}
